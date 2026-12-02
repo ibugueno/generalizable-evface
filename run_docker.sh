@@ -11,7 +11,7 @@ RAW_DATA_DIR="${FACIAL_ANALYSIS_RAW_DATA_DIR:-/home/ignacio.bugueno/cachefs/data
 PROCESSED_DATA_DIR="${FACIAL_ANALYSIS_PROCESSED_DATA_DIR:-/home/ignacio.bugueno/cachefs/datasets/processed_data/facial-analysis}"
 OUTPUT_DIR="${FACIAL_ANALYSIS_OUTPUT_DIR:-/home/ignacio.bugueno/cachefs/event-facial-analysis/output}"
 FACEPTOR_DIR="${FACIAL_ANALYSIS_FACEPTOR_DIR:-${OUTPUT_DIR}/faceptor}"
-FACEPTOR_CONFIG="${FACEPTOR_CONFIG:-/app/faceptor/configs/faceptor_base_stage1_224.yaml}"
+FACEPTOR_CONFIG="${FACEPTOR_CONFIG:-/app/faceptor/faceptor_dir/faceptor_project/expreiments/faceptor/stage_1/train_recog_age_biattr_affect_parsing_align.yaml}"
 
 for required_dir in "${REPO_DIR}" "${RAW_DATA_DIR}" "${PROCESSED_DATA_DIR}"; do
     if [[ ! -d "${required_dir}" ]]; then

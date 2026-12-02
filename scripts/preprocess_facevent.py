@@ -8,6 +8,10 @@ RGB data in the original MP4 and event targets on demand. Optional export flags
 materialize RGB/grayscale frames or representation arrays under the persistent
 output directory.
 
+For a complete dataset, create subject splits first with
+``create_facevent_splits.py`` and pass ``--split-manifest`` plus ``--split``
+here. Each split can then be written directly to its own output directory.
+
 Typical server workflow:
 
   python scripts/preprocess_facevent.py \
@@ -96,12 +100,12 @@ def _output_path(root: Path, category: str, representation: str, clip_key: str, 
     return path / f"frame_{frame_index:06d}{suffix}"
 
 
-def _write_csv(path: Path, rows: list[dict]) -> None:
-    if not rows:
+def _write_csv(path: Path, rows: list[dict], fieldnames: list[str] | None = None) -> None:
+    if not rows and not fieldnames:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", newline="") as handle:
-        writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+        writer = csv.DictWriter(handle, fieldnames=fieldnames or list(rows[0]))
         writer.writeheader()
         writer.writerows(rows)
 
@@ -149,6 +153,8 @@ def main() -> None:
     parser.add_argument("--max-clips", type=int, default=-1)
     parser.add_argument("--max-frames", type=int, default=-1, help="global frame limit across all clips")
     parser.add_argument("--max-frames-per-clip", type=int, default=-1, help="frame limit applied independently to each clip")
+    parser.add_argument("--split-manifest", type=Path, help="clip_split.csv produced before preprocessing")
+    parser.add_argument("--split", choices=("train", "val", "test"), help="process only this split")
     parser.add_argument("--tbr-bins", type=int, default=8)
     parser.add_argument("--lads-tau-us", type=float)
     parser.add_argument("--lads-rate-alpha", type=float, default=1.0)
@@ -157,6 +163,10 @@ def main() -> None:
     parser.add_argument("--adaptive-rate-alpha", type=float, default=1.0)
     parser.add_argument("--write-event-representations", action="store_true")
     parser.add_argument("--write-event-png", action="store_true")
+    parser.add_argument(
+        "--tencode-min-png-bytes", type=int, default=10 * 1024,
+        help="discard Tencode rows and PNGs smaller than this threshold (default: 10240)",
+    )
     parser.add_argument("--export-rgb-frames", action="store_true")
     parser.add_argument("--export-gray-frames", action="store_true")
     args = parser.parse_args()
@@ -164,8 +174,24 @@ def main() -> None:
         parser.error("sequence length, stride and output size must be positive")
     if args.max_frames == 0 or args.max_frames_per_clip == 0:
         parser.error("max-frames and max-frames-per-clip must be positive or -1")
+    if bool(args.split_manifest) != bool(args.split):
+        parser.error("--split-manifest and --split must be provided together")
+    if args.tencode_min_png_bytes < 0:
+        parser.error("Tencode PNG threshold must be non-negative")
 
     videos = sorted(args.dataset_root.rglob("*_face640.mp4"))
+    split_rows = {}
+    if args.split_manifest:
+        with args.split_manifest.open(newline="") as handle:
+            split_rows = {
+                row["clip_key"]: row
+                for row in csv.DictReader(handle)
+                if row.get("split") == args.split
+            }
+        videos = [
+            video for video in videos
+            if _clip_key(video, args.dataset_root) in split_rows
+        ]
     if args.max_clips >= 0:
         videos = videos[: args.max_clips]
     if not videos:
@@ -192,6 +218,9 @@ def main() -> None:
         if args.max_frames >= 0:
             frame_stop = min(frame_stop, frame_start + args.max_frames - processed_frames)
         clip_key = _clip_key(video, args.dataset_root)
+        split_row = split_rows.get(clip_key, {})
+        subject_id = split_row.get("subject_id", "")
+        split_name = split_row.get("split", "")
         with EventWindowReader(event_path) as reader:
             capture.set(cv2.CAP_PROP_POS_FRAMES, frame_start)
             for frame_index in range(frame_start, frame_stop):
@@ -228,18 +257,23 @@ def main() -> None:
                         kwargs["tau_min"] = args.adaptive_tau_min_us
                         kwargs["rate_alpha"] = args.adaptive_rate_alpha
                     target_path = ""
+                    png_path = ""
                     if args.write_event_representations or args.write_event_png:
                         target = make_representation(representation, events, reader.height, reader.width, **kwargs)
                         target = _resize_representation(target, args.output_size)
                         path = _output_path(args.output_root, "event_representations", representation, clip_key, frame_index, ".npy")
+                        if args.write_event_png:
+                            cv2.imwrite(str(path.with_suffix(".png")), _preview(target, representation))
+                            png_path = str(path.with_suffix(".png").resolve())
+                            if (
+                                representation == "tencode"
+                                and path.with_suffix(".png").stat().st_size < args.tencode_min_png_bytes
+                            ):
+                                path.with_suffix(".png").unlink()
+                                continue
                         if args.write_event_representations:
                             np.save(path, target.astype(np.float32))
                             target_path = str(path.resolve())
-                        if args.write_event_png:
-                            cv2.imwrite(str(path.with_suffix(".png")), _preview(target, representation))
-                    png_path = ""
-                    if args.write_event_png:
-                        png_path = str(path.with_suffix(".png").resolve())
 
                     common = {
                         "sample_id": f"{clip_key}:{frame_index}:{representation}",
@@ -262,6 +296,8 @@ def main() -> None:
                         "event_width": reader.width,
                         "timestamp_unit": "us",
                         "num_events": len(events),
+                        "subject_id": subject_id,
+                        "split": split_name,
                         "frame_start": frame_index,
                         "frame_count": 1,
                     }
@@ -280,15 +316,22 @@ def main() -> None:
         if args.max_frames >= 0 and processed_frames >= args.max_frames:
             break
 
+    manifest_fields = [
+        "sample_id", "clip_key", "rgb_path", "gray_path", "event_path", "target_path", "png_path",
+        "representation", "frame_index", "frame_fps", "event_start", "event_end", "event_height",
+        "event_width", "timestamp_unit", "num_events", "subject_id", "split", "frame_start", "frame_count",
+    ]
     if not pair_rows:
-        raise SystemExit("no FacEvent pairs were produced")
-    _write_csv(args.output_root / "pairs.csv", pair_rows)
-    _write_csv(args.output_root / "reconstruction_manifest.csv", reconstruction_rows)
+        if not (args.write_event_png and args.representations == ["tencode"]):
+            raise SystemExit("no FacEvent pairs were produced")
+        print("all Tencode rows were removed by the PNG-size threshold")
+    _write_csv(args.output_root / "pairs.csv", pair_rows, manifest_fields)
+    _write_csv(args.output_root / "reconstruction_manifest.csv", reconstruction_rows, manifest_fields)
     for representation in args.representations:
         pair_subset = [row for row in pair_rows if row["representation"] == representation]
         reconstruction_subset = [row for row in reconstruction_rows if row["representation"] == representation]
-        _write_csv(args.output_root / f"pairs_{representation}.csv", pair_subset)
-        _write_csv(args.output_root / f"reconstruction_manifest_{representation}.csv", reconstruction_subset)
+        _write_csv(args.output_root / f"pairs_{representation}.csv", pair_subset, manifest_fields)
+        _write_csv(args.output_root / f"reconstruction_manifest_{representation}.csv", reconstruction_subset, manifest_fields)
     metadata = {
         "dataset_root": str(args.dataset_root.resolve()),
         "output_root": str(args.output_root.resolve()),
@@ -296,10 +339,13 @@ def main() -> None:
         "fps_window": "[frame_index / fps, (frame_index + 1) / fps)",
         "processed_frames": processed_frames,
         "max_frames_per_clip": args.max_frames_per_clip,
+        "split": args.split,
+        "split_manifest": str(args.split_manifest.resolve()) if args.split_manifest else None,
         "pairs": len(pair_rows),
         "write_event_representations": args.write_event_representations,
         "export_rgb_frames": args.export_rgb_frames,
         "export_gray_frames": args.export_gray_frames,
+        "tencode_min_png_bytes": args.tencode_min_png_bytes,
     }
     args.output_root.mkdir(parents=True, exist_ok=True)
     (args.output_root / "preprocessing.json").write_text(json.dumps(metadata, indent=2) + "\n")

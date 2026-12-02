@@ -64,6 +64,42 @@ class PreprocessTests(unittest.TestCase):
             self.assertTrue(Path(pairs[0]["gray_path"]).is_file())
             self.assertTrue(Path(pairs[0]["png_path"]).is_file())
 
+    def test_tencode_small_png_is_discarded_without_writing_npy(self):
+        from scripts import preprocess_facevent
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "dataset" / "0000" / "0000"
+            root.mkdir(parents=True)
+            video_path = root / "V00_S0001_I00000001_P0001_face640.mp4"
+            event_path = root / "V00_S0001_I00000001_P0001_face640_events.h5"
+            writer = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), 1.0, (8, 8))
+            writer.write(np.zeros((8, 8, 3), dtype=np.uint8))
+            writer.release()
+            with h5py.File(event_path, "w") as handle:
+                group = handle.create_group("events")
+                group.attrs["height"] = 8
+                group.attrs["width"] = 8
+                group["t"] = np.array([0], dtype=np.int64)
+                group["x"] = np.array([1], dtype=np.int16)
+                group["y"] = np.array([1], dtype=np.int16)
+                group["p"] = np.array([1], dtype=np.int8)
+            output = Path(directory) / "output"
+            old_argv = sys.argv
+            sys.argv = [
+                "preprocess_facevent.py", "--dataset-root", str(Path(directory) / "dataset"),
+                "--output-root", str(output), "--representations", "tencode", "--output-size", "8",
+                "--write-event-representations", "--write-event-png", "--tencode-min-png-bytes", "10240",
+            ]
+            try:
+                preprocess_facevent.main()
+            finally:
+                sys.argv = old_argv
+            with (output / "pairs_tencode.csv").open(newline="") as handle:
+                pairs = list(csv.DictReader(handle))
+            self.assertEqual(pairs, [])
+            self.assertFalse(list((output / "event_representations").rglob("*.npy")))
+            self.assertFalse(list((output / "event_representations").rglob("*.png")))
+
 
 if __name__ == "__main__":
     unittest.main()

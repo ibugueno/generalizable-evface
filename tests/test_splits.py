@@ -9,6 +9,36 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 
 
 class SplitManifestTests(unittest.TestCase):
+    def test_create_clip_split_before_representation_generation(self):
+        from scripts import create_facevent_splits
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            dataset_root = root / "FacEvent" / "naturalistic" / "train"
+            for index, subject in enumerate(("S0001", "S0002", "S0003", "S0004")):
+                clip = dataset_root / "0000" / f"{index:04d}"
+                clip.mkdir(parents=True)
+                video = clip / f"V00_{subject}_I00000001_P0001_face640.mp4"
+                video.write_bytes(b"placeholder")
+                video.with_name(video.name.replace("_face640.mp4", "_face640_events.h5")).write_bytes(b"placeholder")
+            output_root = root / "processed"
+            old_argv = sys.argv
+            sys.argv = [
+                "create_facevent_splits.py", "--dataset-root", str(dataset_root),
+                "--output-root", str(output_root), "--seed", "44",
+                "--train-ratio", "0.5", "--val-ratio", "0.25", "--test-ratio", "0.25",
+            ]
+            try:
+                create_facevent_splits.main()
+            finally:
+                sys.argv = old_argv
+
+            with (output_root / "splits" / "clip_split.csv").open(newline="") as handle:
+                clips = list(csv.DictReader(handle))
+            self.assertEqual(len(clips), 4)
+            self.assertEqual({row["subject_id"] for row in clips}, {"S0001", "S0002", "S0003", "S0004"})
+            self.assertEqual({row["split"] for row in clips}, {"train", "val", "test"})
+
     def test_subjects_are_exclusive_and_small_tencode_rows_are_removed(self):
         from scripts import split_facevent_manifests
 

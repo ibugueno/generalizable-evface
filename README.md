@@ -37,6 +37,8 @@ available through `scripts/train_reconstruction.py` for compatibility.
   streams from a lightweight CSV manifest.
 - `scripts/build_facevent_manifest.py`: creates clip-window rows from the
   FacEvent layout without loading the 472 GB event corpus into memory.
+- `scripts/create_facevent_splits.py`: creates deterministic subject-exclusive
+  clip manifests before representation generation.
 - `scripts/generate_representations.py`: generates the supported `float32`
   event representations, including Tencode and adaptive TimeSurface.
 - `scripts/train_reconstruction.py`: single-GPU reconstruction training with
@@ -55,9 +57,9 @@ available through `scripts/train_reconstruction.py` for compatibility.
 - `facial_analysis.downstream`: task-head boundaries for future FLL and FER
   students that consume event-teacher features only.
 
-This first version intentionally does not automatically download, validate,
-split, or copy the complete FacEvent database. The server controls which
-subset is downloaded and where it is stored.
+This first version intentionally does not automatically download or validate
+the complete FacEvent database. The server controls which data is downloaded
+and where it is stored; splitting and preprocessing are explicit commands.
 
 ## Train the ViT-Small event student
 
@@ -153,10 +155,9 @@ On the DGX layout, start the container with GPU 0 only:
 ./run_docker.sh
 ```
 
-`run_docker.sh` defaults `FACEPTOR_CONFIG` to
-`/app/faceptor/configs/faceptor_base_stage1_224.yaml`, so the explicit
-environment variable is optional when that file is present in the Faceptor
-volume. The default host paths are:
+`run_docker.sh` expects the official Faceptor checkout at
+`/app/faceptor/faceptor_dir` and defaults `FACEPTOR_CONFIG` to the official
+stage-1 YAML inside that checkout. The default host paths are:
 
 - repository: `/home/ignacio.bugueno/cachefs/event-facial-analysis`
 - raw FacEvent data: `/home/ignacio.bugueno/cachefs/datasets/raw_data/facial-analysis`
@@ -180,8 +181,10 @@ shared-memory segment. Override the host paths with
 `FACIAL_ANALYSIS_FACEPTOR_DIR` when needed.
 
 The Faceptor mount must contain the official repository's
-`faceptor_project/core/...` tree. The downloaded Faceptor checkpoint is not
-committed and should remain in the server's model/persistent storage.
+`faceptor_dir/faceptor_project/core/...` tree. The downloaded Faceptor
+checkpoint is not committed and should remain in the server's persistent
+storage. The complete server sequence is documented in
+[`SERVER_RUNBOOK.md`](SERVER_RUNBOOK.md).
 
 ## FacEvent manifest
 
@@ -251,36 +254,47 @@ python scripts/train_reconstruction.py \
   --config configs/reconstruction.yaml
 ```
 
-## Exclusive subject splits
+## Subject splits before Tencode generation
 
-After preprocessing, create a deterministic subject-disjoint split. The
-default Tencode filter removes rows whose Tencode preview PNG is smaller than
-10 KiB and removes the corresponding RGB/grayscale pair from the manifests;
-the generated files themselves are not deleted.
-
-For the full dataset, `--write-event-png` is sufficient for the 10 KiB filter;
-`--write-event-representations` is optional because training can regenerate
-Tencode directly from each HDF5 time window. RGB remains in the source MP4 and
-grayscale is generated from the synchronized RGB target. Add
-`--export-rgb-frames --export-gray-frames` only when materialized image files
-are explicitly needed.
+Create the subject-exclusive split before reading event HDF5 files or writing
+Tencode. This scans only the raw MP4/HDF5 filenames, so no generated arrays or
+representations need to be moved between splits:
 
 ```bash
-python scripts/split_facevent_manifests.py \
-  --input-root /app/datasets/processed_data/facial-analysis \
+python scripts/create_facevent_splits.py \
+  --dataset-root /app/datasets/raw_data/facial-analysis/datasets/FacEvent/naturalistic/train \
   --output-root /app/datasets/processed_data/facial-analysis \
   --seed 44 \
   --train-ratio 0.8 \
   --val-ratio 0.1 \
-  --test-ratio 0.1 \
-  --tencode-min-png-bytes 10240
+  --test-ratio 0.1
 ```
 
-This writes `splits/subject_split.csv`, `splits/split_summary.json`, enriched
-manifests with `subject_id` and `split`, and separate
-`*_train.csv`, `*_val.csv`, and `*_test.csv` manifests. A subject is assigned
-to exactly one split, so no temporal window from that subject can cross the
-train/validation/test boundary.
+Then preprocess each split directly into its final directory. For the current
+Tencode-only experiment, do not pass `--write-event-representations`: the
+trainer regenerates Tencode from the HDF5 time window, while the PNG is kept
+only for the 10 KiB filtering rule and visual inspection.
+
+```bash
+for split in train val test; do
+  python scripts/preprocess_facevent.py \
+    --dataset-root /app/datasets/raw_data/facial-analysis/datasets/FacEvent/naturalistic/train \
+    --output-root "/app/datasets/processed_data/facial-analysis/${split}" \
+    --split-manifest /app/datasets/processed_data/facial-analysis/splits/clip_split.csv \
+    --split "${split}" \
+    --representations tencode \
+    --sequence-length 1 \
+    --stride 1 \
+    --output-size 224 \
+    --write-event-png \
+    --tencode-min-png-bytes 10240
+done
+```
+
+The preprocessing command discards Tencode samples whose PNG is below 10 KiB
+and does not create an `.npy` file for discarded samples. The resulting split
+manifests contain `subject_id` and `split`; RGB remains in the source MP4 and
+grayscale is derived from the synchronized RGB target during training.
 
 ## Generate representations
 

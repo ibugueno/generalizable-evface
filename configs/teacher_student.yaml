@@ -1,15 +1,15 @@
-manifest: /app/persistent/preprocessed/facevent_train/reconstruction_manifest_acc.csv
-output_dir: /app/persistent/pretraining/event-vit-small-acc
-representation: acc
+manifest: /app/datasets/processed_data/facial-analysis/train/reconstruction_manifest_tencode.csv
+output_dir: /app/output/pretraining/tencode-faceptor
+representation: tencode
 image_size: 224
-sequence_length: 8
+sequence_length: 1
 event_height: 640
 event_width: 640
-timestamp_unit: s
+timestamp_unit: us
 event_layout: txyP
 teacher_type: faceptor
 faceptor_factory: facial_analysis.faceptor_factory:make_faceptor_backbone
-teacher_checkpoint: /app/persistent/models/faceptor/checkpoint_rank0_iter_50000.pth.tar
+teacher_checkpoint: /app/faceptor/faceptor_dir/output/faceptor/stage_1/train_recog_age_biattr_affect_parsing_align/20231223_234836/checkpoints/checkpoint_rank0_iter_50000.pth.tar
 faceptor_mean: [0.48145466, 0.4578275, 0.40821073]
 faceptor_std: [0.26862954, 0.26130258, 0.27577711]
 event_timm_pretrained: false

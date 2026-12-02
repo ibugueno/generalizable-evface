@@ -1,0 +1,205 @@
+# DGX server runbook
+
+This runbook uses the requested nested layout:
+
+```text
+/home/ignacio.bugueno/cachefs/event-facial-analysis/
+├── output/
+└── event-facial-analysis/          # this repository
+```
+
+The raw FacEvent data remains outside the repository. Only GPU 0 is exposed to
+the container.
+
+## 1. Clone the repository
+
+Run these commands on the server host. If the inner repository already exists,
+use the update commands instead of cloning again.
+
+```bash
+HOST_ROOT=/home/ignacio.bugueno/cachefs/event-facial-analysis
+REPO_DIR="$HOST_ROOT/event-facial-analysis"
+OUTPUT_DIR="$HOST_ROOT/output"
+RAW_DIR=/home/ignacio.bugueno/cachefs/datasets/raw_data/facial-analysis
+PROCESSED_DIR=/home/ignacio.bugueno/cachefs/datasets/processed_data/facial-analysis
+
+mkdir -p "$HOST_ROOT" "$OUTPUT_DIR" "$PROCESSED_DIR"
+
+cd "$HOST_ROOT"
+git clone \
+  --branch ibugueno/initial-reconstruction \
+  --single-branch \
+  https://github.com/ibugueno/generalizable-evface.git \
+  event-facial-analysis
+```
+
+For an existing inner checkout:
+
+```bash
+cd "$REPO_DIR"
+git fetch origin ibugueno/initial-reconstruction
+git switch ibugueno/initial-reconstruction
+git pull --ff-only origin ibugueno/initial-reconstruction
+```
+
+## 2. Download Faceptor code and weights
+
+The official Faceptor repository is cloned under the persistent output mount.
+The official model folder is downloaded into its `output` directory.
+
+```bash
+FACEPTOR_DIR="$OUTPUT_DIR/faceptor"
+mkdir -p "$FACEPTOR_DIR"
+
+git clone https://github.com/lxq1000/Faceptor.git \
+  "$FACEPTOR_DIR/faceptor_dir"
+
+python3 -m pip install --user --upgrade gdown
+export PATH="$HOME/.local/bin:$PATH"
+
+gdown --folder \
+  'https://drive.google.com/drive/folders/1dMuoto2JFGjek74qa-6twQygQcfqLalL' \
+  -O "$FACEPTOR_DIR/faceptor_dir/output"
+
+find "$FACEPTOR_DIR/faceptor_dir/output" \
+  -type f -name 'checkpoint_rank0_iter_50000.pth.tar' -print
+```
+
+The expected Base Stage-1 checkpoint is:
+
+```text
+$FACEPTOR_DIR/faceptor_dir/output/faceptor/stage_1/train_recog_age_biattr_affect_parsing_align/20231223_234836/checkpoints/checkpoint_rank0_iter_50000.pth.tar
+```
+
+## 3. Build and start the container
+
+```bash
+cd "$REPO_DIR"
+./build_docker.sh
+
+FACIAL_ANALYSIS_REPO_DIR="$REPO_DIR" \
+FACIAL_ANALYSIS_RAW_DATA_DIR="$RAW_DIR" \
+FACIAL_ANALYSIS_PROCESSED_DATA_DIR="$PROCESSED_DIR" \
+FACIAL_ANALYSIS_OUTPUT_DIR="$OUTPUT_DIR" \
+FACIAL_ANALYSIS_FACEPTOR_DIR="$FACEPTOR_DIR" \
+./run_docker.sh
+```
+
+## 4. Create subject splits before generating Tencode
+
+Run the following commands inside the container:
+
+```bash
+cd /app/facial-analysis
+
+DATASET_ROOT=/app/datasets/raw_data/facial-analysis/datasets/FacEvent/naturalistic/train
+PROCESSED_ROOT=/app/datasets/processed_data/facial-analysis
+
+python scripts/create_facevent_splits.py \
+  --dataset-root "$DATASET_ROOT" \
+  --output-root "$PROCESSED_ROOT" \
+  --seed 44 \
+  --train-ratio 0.8 \
+  --val-ratio 0.1 \
+  --test-ratio 0.1
+```
+
+This stage only scans filenames. It assigns each subject to exactly one split
+and writes:
+
+```text
+$PROCESSED_ROOT/splits/subject_split.csv
+$PROCESSED_ROOT/splits/clip_split.csv
+$PROCESSED_ROOT/splits/split_summary.json
+```
+
+## 5. Generate only Tencode PNGs and manifests
+
+Tencode is generated independently for each split, directly in its final
+directory. The 10 KiB rule is applied while preprocessing. Do not pass
+`--write-event-representations`: `.npy` event arrays are not needed because the
+training dataset regenerates Tencode from each HDF5 time window.
+
+```bash
+for split in train val test; do
+  python scripts/preprocess_facevent.py \
+    --dataset-root "$DATASET_ROOT" \
+    --output-root "$PROCESSED_ROOT/$split" \
+    --split-manifest "$PROCESSED_ROOT/splits/clip_split.csv" \
+    --split "$split" \
+    --representations tencode \
+    --sequence-length 1 \
+    --stride 1 \
+    --output-size 224 \
+    --write-event-png \
+    --tencode-min-png-bytes 10240
+done
+```
+
+The resulting training manifest is:
+
+```text
+/app/datasets/processed_data/facial-analysis/train/reconstruction_manifest_tencode.csv
+```
+
+RGB remains in the original MP4 files. Grayscale targets are derived from the
+synchronized RGB frame during training. Samples with Tencode PNGs smaller than
+10 KiB, together with their RGB/grayscale pair rows, are discarded.
+
+If an older run created Tencode `.npy` files, inspect and remove only those
+files after confirming the printed list:
+
+```bash
+find "$PROCESSED_ROOT" \
+  -type f -path '*/event_representations/tencode/*.npy' -print
+
+find "$PROCESSED_ROOT" \
+  -type f -path '*/event_representations/tencode/*.npy' -delete
+```
+
+## 6. Train the Tencode-to-RGB event student
+
+The RGB Faceptor teacher is frozen. The event ViT-Small/16 student and RGB
+decoder are trainable. This is the mono-frame version: one Tencode window is
+paired with one RGB target and no neighboring RGB context is used.
+
+```bash
+FACEPTOR_CHECKPOINT="$(find /app/faceptor/faceptor_dir/output \
+  -type f \
+  -path '*/faceptor/stage_1/train_recog_age_biattr_affect_parsing_align/*/checkpoints/checkpoint_rank0_iter_50000.pth.tar' \
+  -print -quit)"
+
+test -f "$FACEPTOR_CHECKPOINT"
+test -f "$FACEPTOR_CONFIG"
+
+python scripts/train_teacher_student.py \
+  --manifest /app/datasets/processed_data/facial-analysis/train/reconstruction_manifest_tencode.csv \
+  --output-dir /app/output/pretraining/tencode-faceptor \
+  --representation tencode \
+  --teacher-type faceptor \
+  --teacher-checkpoint "$FACEPTOR_CHECKPOINT" \
+  --faceptor-factory facial_analysis.faceptor_factory:make_faceptor_backbone \
+  --image-size 224 \
+  --sequence-length 1 \
+  --event-height 640 \
+  --event-width 640 \
+  --timestamp-unit us \
+  --batch-size 1 \
+  --epochs 20 \
+  --num-workers 4 \
+  --learning-rate 1e-4 \
+  --weight-decay 0.05 \
+  --amp \
+  --device cuda:0
+```
+
+Training artifacts are written to:
+
+```text
+/home/ignacio.bugueno/cachefs/event-facial-analysis/output/pretraining/tencode-faceptor
+```
+
+The trainer writes `best.pt`, `last.pt`, `best_event_teacher.pt`, and
+`train_metrics.csv`. The reported SSIM/PSNR values are fit diagnostics because
+this proof-of-concept run trains on the selected training subjects; the
+validation and test manifests remain available for later evaluation.
