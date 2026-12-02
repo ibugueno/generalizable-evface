@@ -180,10 +180,10 @@ shared-memory segment. Override the host paths with
 `FACIAL_ANALYSIS_PROCESSED_DATA_DIR`, `FACIAL_ANALYSIS_OUTPUT_DIR`, or
 `FACIAL_ANALYSIS_FACEPTOR_DIR` when needed.
 
-The Faceptor mount must contain the official repository's
-`faceptor_dir/faceptor_project/core/...` tree. The downloaded Faceptor
-checkpoint is not committed and should remain in the server's persistent
-storage. The complete server sequence is documented in
+The Faceptor mount is writable so the official repository and checkpoint can
+be downloaded from inside the container. The downloaded Faceptor checkpoint is
+not committed and remains in the server's persistent storage. The complete
+server sequence is documented in
 [`SERVER_RUNBOOK.md`](SERVER_RUNBOOK.md).
 
 ## FacEvent manifest

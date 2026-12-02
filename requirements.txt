@@ -8,3 +8,4 @@ easydict==1.13
 tensorboard==2.15.1
 timm==0.9.12
 huggingface_hub==0.20.3
+gdown==5.2.0

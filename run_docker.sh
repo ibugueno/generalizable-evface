@@ -20,11 +20,7 @@ for required_dir in "${REPO_DIR}" "${RAW_DATA_DIR}" "${PROCESSED_DATA_DIR}"; do
     fi
 done
 mkdir -p "${OUTPUT_DIR}"
-if [[ ! -d "${FACEPTOR_DIR}" ]]; then
-    echo "Faceptor directory does not exist: ${FACEPTOR_DIR}" >&2
-    echo "Set FACIAL_ANALYSIS_FACEPTOR_DIR to the cloned Faceptor directory and weights." >&2
-    exit 1
-fi
+mkdir -p "${FACEPTOR_DIR}"
 
 docker rm -fv "${CONTAINER_NAME}" >/dev/null 2>&1 || true
 
@@ -44,5 +40,5 @@ docker run -it \
     -v "${PROCESSED_DATA_DIR}:/app/datasets/processed_data/facial-analysis" \
     -v "${OUTPUT_DIR}:/app/output" \
     -v "${OUTPUT_DIR}:/app/persistent" \
-    -v "${FACEPTOR_DIR}:/app/faceptor:ro" \
+    -v "${FACEPTOR_DIR}:/app/faceptor" \
     "${IMAGE_NAME}" bash

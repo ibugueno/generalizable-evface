@@ -20,6 +20,7 @@ use the update commands instead of cloning again.
 HOST_ROOT=/home/ignacio.bugueno/cachefs/event-facial-analysis
 REPO_DIR="$HOST_ROOT/event-facial-analysis"
 OUTPUT_DIR="$HOST_ROOT/output"
+FACEPTOR_DIR="$OUTPUT_DIR/faceptor"
 RAW_DIR=/home/ignacio.bugueno/cachefs/datasets/raw_data/facial-analysis
 PROCESSED_DIR=/home/ignacio.bugueno/cachefs/datasets/processed_data/facial-analysis
 
@@ -42,36 +43,7 @@ git switch ibugueno/initial-reconstruction
 git pull --ff-only origin ibugueno/initial-reconstruction
 ```
 
-## 2. Download Faceptor code and weights
-
-The official Faceptor repository is cloned under the persistent output mount.
-The official model folder is downloaded into its `output` directory.
-
-```bash
-FACEPTOR_DIR="$OUTPUT_DIR/faceptor"
-mkdir -p "$FACEPTOR_DIR"
-
-git clone https://github.com/lxq1000/Faceptor.git \
-  "$FACEPTOR_DIR/faceptor_dir"
-
-python3 -m pip install --user --upgrade gdown
-export PATH="$HOME/.local/bin:$PATH"
-
-gdown --folder \
-  'https://drive.google.com/drive/folders/1dMuoto2JFGjek74qa-6twQygQcfqLalL' \
-  -O "$FACEPTOR_DIR/faceptor_dir/output"
-
-find "$FACEPTOR_DIR/faceptor_dir/output" \
-  -type f -name 'checkpoint_rank0_iter_50000.pth.tar' -print
-```
-
-The expected Base Stage-1 checkpoint is:
-
-```text
-$FACEPTOR_DIR/faceptor_dir/output/faceptor/stage_1/train_recog_age_biattr_affect_parsing_align/20231223_234836/checkpoints/checkpoint_rank0_iter_50000.pth.tar
-```
-
-## 3. Build and start the container
+## 2. Build and start the container on the server host
 
 ```bash
 cd "$REPO_DIR"
@@ -83,6 +55,37 @@ FACIAL_ANALYSIS_PROCESSED_DATA_DIR="$PROCESSED_DIR" \
 FACIAL_ANALYSIS_OUTPUT_DIR="$OUTPUT_DIR" \
 FACIAL_ANALYSIS_FACEPTOR_DIR="$FACEPTOR_DIR" \
 ./run_docker.sh
+```
+
+The command opens a shell inside the container. The Faceptor mount is writable;
+the code and weights will be downloaded there from inside Docker.
+
+## 3. Download Faceptor inside Docker
+
+Run these commands inside the container. The official Faceptor source is
+cloned into persistent storage, and `gdown` is already installed in the image.
+
+```bash
+FACEPTOR_DIR=/app/faceptor
+
+if [[ ! -d "$FACEPTOR_DIR/faceptor_dir/.git" ]]; then
+  git clone https://github.com/lxq1000/Faceptor.git \
+    "$FACEPTOR_DIR/faceptor_dir"
+fi
+
+mkdir -p "$FACEPTOR_DIR/faceptor_dir/output"
+gdown --folder \
+  'https://drive.google.com/drive/folders/1dMuoto2JFGjek74qa-6twQygQcfqLalL' \
+  -O "$FACEPTOR_DIR/faceptor_dir/output"
+
+find "$FACEPTOR_DIR/faceptor_dir/output" \
+  -type f -name 'checkpoint_rank0_iter_50000.pth.tar' -print
+```
+
+The expected Base Stage-1 checkpoint is under:
+
+```text
+/app/faceptor/faceptor_dir/output/faceptor/stage_1/train_recog_age_biattr_affect_parsing_align/*/checkpoints/checkpoint_rank0_iter_50000.pth.tar
 ```
 
 ## 4. Create subject splits before generating Tencode
