@@ -91,7 +91,21 @@ The expected Base Stage-1 checkpoint is under:
 /app/faceptor/faceptor_dir/output/faceptor/stage_1/train_recog_age_biattr_affect_parsing_align/*/checkpoints/checkpoint_rank0_iter_50000.pth.tar
 ```
 
-## 4. Create subject splits before generating Tencode
+## 4. Clean generated processed data before a fresh run
+
+Run this inside Docker after stopping any preprocessing workers. It deletes only
+the contents of the processed-data mount. It does not touch raw FacEvent data,
+Faceptor, the repository, or `/app/output`.
+
+```bash
+export PROCESSED_ROOT=/app/datasets/processed_data/facial-analysis
+test "$PROCESSED_ROOT" = "/app/datasets/processed_data/facial-analysis"
+
+find "$PROCESSED_ROOT" -mindepth 1 -maxdepth 1 -print
+find "$PROCESSED_ROOT" -mindepth 1 -maxdepth 1 -exec rm -rf -- {} +
+```
+
+## 5. Create subject splits before generating Tencode
 
 Run the following commands inside the container:
 
@@ -119,17 +133,17 @@ $PROCESSED_ROOT/splits/clip_split.csv
 $PROCESSED_ROOT/splits/split_summary.json
 ```
 
-## 5. Generate only Tencode PNGs and manifests
+## 6. Generate Tencode `.npy` targets and manifests
 
 Tencode is generated independently for each split, directly in its final
 directory. The 10 KiB rule is applied while preprocessing. Do not pass
-`--write-event-representations`: `.npy` event arrays are not needed because the
-training dataset regenerates Tencode from each HDF5 time window. The workers
-process disjoint clips in parallel; start with four workers and increase only
-if the server storage keeps up.
+`--write-event-png`: PNG bytes are encoded in memory only for the 10 KiB test;
+accepted Tencode arrays are saved as `.npy` targets for training. The workers
+process disjoint clips in parallel; start with 16 workers and increase only if
+the server storage keeps up.
 
 ```bash
-PREPROCESS_WORKERS=4
+PREPROCESS_WORKERS=16
 
 for split in train val test; do
   mkdir -p "$PROCESSED_ROOT/$split/logs"
@@ -148,7 +162,8 @@ for split in train val test; do
         --sequence-length 1 \
         --stride 1 \
         --output-size 224 \
-        --write-event-png \
+        --write-event-representations \
+        --filter-tencode-png-bytes \
         --tencode-min-png-bytes 10240
     ) > "$PROCESSED_ROOT/$split/logs/worker${worker}.log" 2>&1 &
     pids+=("$!")
@@ -183,20 +198,10 @@ The resulting training manifest is:
 
 RGB remains in the original MP4 files. Grayscale targets are derived from the
 synchronized RGB frame during training. Samples with Tencode PNGs smaller than
-10 KiB, together with their RGB/grayscale pair rows, are discarded.
+10 KiB, together with their RGB/grayscale pair rows, are discarded. PNG files
+are not saved; the accepted `.npy` files are the training inputs.
 
-If an older run created Tencode `.npy` files, inspect and remove only those
-files after confirming the printed list:
-
-```bash
-find "$PROCESSED_ROOT" \
-  -type f -path '*/event_representations/tencode/*.npy' -print
-
-find "$PROCESSED_ROOT" \
-  -type f -path '*/event_representations/tencode/*.npy' -delete
-```
-
-## 6. Train the Tencode-to-RGB event student
+## 7. Train the Tencode-to-RGB event student
 
 The RGB Faceptor teacher is frozen. The event ViT-Small/16 student and RGB
 decoder are trainable. This is the mono-frame version: one Tencode window is

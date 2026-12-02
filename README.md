@@ -271,9 +271,9 @@ python scripts/create_facevent_splits.py \
 ```
 
 Then preprocess each split directly into its final directory. For the current
-Tencode-only experiment, do not pass `--write-event-representations`: the
-trainer regenerates Tencode from the HDF5 time window, while the PNG is kept
-only for the 10 KiB filtering rule and visual inspection.
+Tencode-only experiment, save accepted Tencode arrays as `.npy` and perform the
+10 KiB PNG-size test in memory. Do not pass `--write-event-png` unless PNG
+visualizations are explicitly needed.
 
 For the complete server workflow, use the parallel-worker command in
 [`SERVER_RUNBOOK.md`](SERVER_RUNBOOK.md). A single worker can be run with

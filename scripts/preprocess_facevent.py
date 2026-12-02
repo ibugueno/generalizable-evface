@@ -167,6 +167,10 @@ def main() -> None:
     parser.add_argument("--write-event-representations", action="store_true")
     parser.add_argument("--write-event-png", action="store_true")
     parser.add_argument(
+        "--filter-tencode-png-bytes", action="store_true",
+        help="check Tencode PNG size in memory without saving PNG files",
+    )
+    parser.add_argument(
         "--tencode-min-png-bytes", type=int, default=10 * 1024,
         help="discard Tencode rows and PNGs smaller than this threshold (default: 10240)",
     )
@@ -269,22 +273,24 @@ def main() -> None:
                         kwargs["rate_alpha"] = args.adaptive_rate_alpha
                     target_path = ""
                     png_path = ""
-                    if args.write_event_representations or args.write_event_png:
+                    check_tencode_size = args.filter_tencode_png_bytes and representation == "tencode"
+                    if args.write_event_representations or args.write_event_png or check_tencode_size:
                         target = make_representation(representation, events, reader.height, reader.width, **kwargs)
                         target = _resize_representation(target, args.output_size)
                         path = _output_path(args.output_root, "event_representations", representation, clip_key, frame_index, ".npy")
-                        if args.write_event_png:
+                        if args.write_event_png or check_tencode_size:
                             preview_path = path.with_suffix(".png")
                             encoded_ok, encoded = cv2.imencode(".png", _preview(target, representation))
                             if not encoded_ok:
                                 raise RuntimeError(f"could not encode representation preview {preview_path}")
                             if (
-                                representation == "tencode"
+                                check_tencode_size
                                 and encoded.nbytes < args.tencode_min_png_bytes
                             ):
                                 continue
-                            encoded.tofile(str(preview_path))
-                            png_path = str(preview_path.resolve())
+                            if args.write_event_png:
+                                encoded.tofile(str(preview_path))
+                                png_path = str(preview_path.resolve())
                         if args.write_event_representations:
                             np.save(path, target.astype(np.float32))
                             target_path = str(path.resolve())
@@ -336,7 +342,10 @@ def main() -> None:
         "event_width", "timestamp_unit", "num_events", "subject_id", "split", "frame_start", "frame_count",
     ]
     if not pair_rows:
-        if not (args.write_event_png and args.representations == ["tencode"]):
+        if not (
+            args.representations == ["tencode"]
+            and (args.write_event_png or args.filter_tencode_png_bytes)
+        ):
             raise SystemExit("no FacEvent pairs were produced")
         print("all Tencode rows were removed by the PNG-size threshold")
     suffix = args.manifest_suffix
@@ -367,6 +376,7 @@ def main() -> None:
         "write_event_representations": args.write_event_representations,
         "export_rgb_frames": args.export_rgb_frames,
         "export_gray_frames": args.export_gray_frames,
+        "filter_tencode_png_bytes": args.filter_tencode_png_bytes,
         "tencode_min_png_bytes": args.tencode_min_png_bytes,
     }
     args.output_root.mkdir(parents=True, exist_ok=True)

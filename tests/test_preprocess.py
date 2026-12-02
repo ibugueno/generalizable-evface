@@ -88,7 +88,8 @@ class PreprocessTests(unittest.TestCase):
             sys.argv = [
                 "preprocess_facevent.py", "--dataset-root", str(Path(directory) / "dataset"),
                 "--output-root", str(output), "--representations", "tencode", "--output-size", "8",
-                "--write-event-representations", "--write-event-png", "--tencode-min-png-bytes", "10240",
+                "--write-event-representations", "--filter-tencode-png-bytes",
+                "--tencode-min-png-bytes", "10240",
             ]
             try:
                 preprocess_facevent.main()
