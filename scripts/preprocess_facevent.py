@@ -155,6 +155,9 @@ def main() -> None:
     parser.add_argument("--max-frames-per-clip", type=int, default=-1, help="frame limit applied independently to each clip")
     parser.add_argument("--split-manifest", type=Path, help="clip_split.csv produced before preprocessing")
     parser.add_argument("--split", choices=("train", "val", "test"), help="process only this split")
+    parser.add_argument("--worker-index", type=int, default=0, help="parallel preprocessing worker index")
+    parser.add_argument("--num-workers", type=int, default=1, help="number of parallel preprocessing workers")
+    parser.add_argument("--manifest-suffix", default="", help="suffix for manifests written by a parallel worker")
     parser.add_argument("--tbr-bins", type=int, default=8)
     parser.add_argument("--lads-tau-us", type=float)
     parser.add_argument("--lads-rate-alpha", type=float, default=1.0)
@@ -176,6 +179,8 @@ def main() -> None:
         parser.error("max-frames and max-frames-per-clip must be positive or -1")
     if bool(args.split_manifest) != bool(args.split):
         parser.error("--split-manifest and --split must be provided together")
+    if args.num_workers <= 0 or not 0 <= args.worker_index < args.num_workers:
+        parser.error("worker-index must be in [0, num-workers) and num-workers must be positive")
     if args.tencode_min_png_bytes < 0:
         parser.error("Tencode PNG threshold must be non-negative")
 
@@ -191,6 +196,11 @@ def main() -> None:
         videos = [
             video for video in videos
             if _clip_key(video, args.dataset_root) in split_rows
+        ]
+    if args.num_workers > 1:
+        videos = [
+            video for index, video in enumerate(videos)
+            if index % args.num_workers == args.worker_index
         ]
     if args.max_clips >= 0:
         videos = videos[: args.max_clips]
@@ -329,13 +339,18 @@ def main() -> None:
         if not (args.write_event_png and args.representations == ["tencode"]):
             raise SystemExit("no FacEvent pairs were produced")
         print("all Tencode rows were removed by the PNG-size threshold")
-    _write_csv(args.output_root / "pairs.csv", pair_rows, manifest_fields)
-    _write_csv(args.output_root / "reconstruction_manifest.csv", reconstruction_rows, manifest_fields)
+    suffix = args.manifest_suffix
+    _write_csv(args.output_root / f"pairs{suffix}.csv", pair_rows, manifest_fields)
+    _write_csv(args.output_root / f"reconstruction_manifest{suffix}.csv", reconstruction_rows, manifest_fields)
     for representation in args.representations:
         pair_subset = [row for row in pair_rows if row["representation"] == representation]
         reconstruction_subset = [row for row in reconstruction_rows if row["representation"] == representation]
-        _write_csv(args.output_root / f"pairs_{representation}.csv", pair_subset, manifest_fields)
-        _write_csv(args.output_root / f"reconstruction_manifest_{representation}.csv", reconstruction_subset, manifest_fields)
+        _write_csv(args.output_root / f"pairs_{representation}{suffix}.csv", pair_subset, manifest_fields)
+        _write_csv(
+            args.output_root / f"reconstruction_manifest_{representation}{suffix}.csv",
+            reconstruction_subset,
+            manifest_fields,
+        )
     metadata = {
         "dataset_root": str(args.dataset_root.resolve()),
         "output_root": str(args.output_root.resolve()),
@@ -345,6 +360,9 @@ def main() -> None:
         "max_frames_per_clip": args.max_frames_per_clip,
         "split": args.split,
         "split_manifest": str(args.split_manifest.resolve()) if args.split_manifest else None,
+        "worker_index": args.worker_index,
+        "num_workers": args.num_workers,
+        "manifest_suffix": suffix,
         "pairs": len(pair_rows),
         "write_event_representations": args.write_event_representations,
         "export_rgb_frames": args.export_rgb_frames,
@@ -352,7 +370,7 @@ def main() -> None:
         "tencode_min_png_bytes": args.tencode_min_png_bytes,
     }
     args.output_root.mkdir(parents=True, exist_ok=True)
-    (args.output_root / "preprocessing.json").write_text(json.dumps(metadata, indent=2) + "\n")
+    (args.output_root / f"preprocessing{suffix}.json").write_text(json.dumps(metadata, indent=2) + "\n")
     print(f"wrote {len(pair_rows)} pair rows and {len(reconstruction_rows)} reconstruction rows")
 
 

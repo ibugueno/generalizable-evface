@@ -124,22 +124,55 @@ $PROCESSED_ROOT/splits/split_summary.json
 Tencode is generated independently for each split, directly in its final
 directory. The 10 KiB rule is applied while preprocessing. Do not pass
 `--write-event-representations`: `.npy` event arrays are not needed because the
-training dataset regenerates Tencode from each HDF5 time window.
+training dataset regenerates Tencode from each HDF5 time window. The workers
+process disjoint clips in parallel; start with four workers and increase only
+if the server storage keeps up.
 
 ```bash
+PREPROCESS_WORKERS=4
+
 for split in train val test; do
-  python scripts/preprocess_facevent.py \
-    --dataset-root "$DATASET_ROOT" \
-    --output-root "$PROCESSED_ROOT/$split" \
-    --split-manifest "$PROCESSED_ROOT/splits/clip_split.csv" \
-    --split "$split" \
-    --representations tencode \
-    --sequence-length 1 \
-    --stride 1 \
-    --output-size 224 \
-    --write-event-png \
-    --tencode-min-png-bytes 10240
+  mkdir -p "$PROCESSED_ROOT/$split/logs"
+  pids=()
+  for worker in $(seq 0 $((PREPROCESS_WORKERS - 1))); do
+    (
+      python scripts/preprocess_facevent.py \
+        --dataset-root "$DATASET_ROOT" \
+        --output-root "$PROCESSED_ROOT/$split" \
+        --split-manifest "$PROCESSED_ROOT/splits/clip_split.csv" \
+        --split "$split" \
+        --worker-index "$worker" \
+        --num-workers "$PREPROCESS_WORKERS" \
+        --manifest-suffix "_worker${worker}" \
+        --representations tencode \
+        --sequence-length 1 \
+        --stride 1 \
+        --output-size 224 \
+        --write-event-png \
+        --tencode-min-png-bytes 10240
+    ) > "$PROCESSED_ROOT/$split/logs/worker${worker}.log" 2>&1 &
+    pids+=("$!")
+  done
+
+  status=0
+  for pid in "${pids[@]}"; do
+    wait "$pid" || status=1
+  done
+  if [[ "$status" -ne 0 ]]; then
+    exit "$status"
+  fi
+
+  python scripts/merge_facevent_manifests.py \
+    --input-root "$PROCESSED_ROOT/$split" \
+    --representation tencode
 done
+```
+
+Worker logs are saved under `train/logs`, `val/logs`, and `test/logs`. For
+example:
+
+```bash
+tail -f "$PROCESSED_ROOT/train/logs/worker0.log"
 ```
 
 The resulting training manifest is:

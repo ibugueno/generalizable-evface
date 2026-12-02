@@ -275,21 +275,10 @@ Tencode-only experiment, do not pass `--write-event-representations`: the
 trainer regenerates Tencode from the HDF5 time window, while the PNG is kept
 only for the 10 KiB filtering rule and visual inspection.
 
-```bash
-for split in train val test; do
-  python scripts/preprocess_facevent.py \
-    --dataset-root /app/datasets/raw_data/facial-analysis/datasets/FacEvent/naturalistic/train \
-    --output-root "/app/datasets/processed_data/facial-analysis/${split}" \
-    --split-manifest /app/datasets/processed_data/facial-analysis/splits/clip_split.csv \
-    --split "${split}" \
-    --representations tencode \
-    --sequence-length 1 \
-    --stride 1 \
-    --output-size 224 \
-    --write-event-png \
-    --tencode-min-png-bytes 10240
-done
-```
+For the complete server workflow, use the parallel-worker command in
+[`SERVER_RUNBOOK.md`](SERVER_RUNBOOK.md). A single worker can be run with
+`--worker-index 0 --num-workers 1`; multiple workers process disjoint clips and
+are merged afterward with `scripts/merge_facevent_manifests.py`.
 
 The preprocessing command discards Tencode samples whose PNG is below 10 KiB
 and does not create an `.npy` file for discarded samples. The resulting split

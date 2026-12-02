@@ -9,6 +9,47 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 
 
 class SplitManifestTests(unittest.TestCase):
+    def test_parallel_worker_manifests_merge_without_moving_targets(self):
+        from scripts import merge_facevent_manifests
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fields = ["sample_id", "representation", "subject_id", "split"]
+            for worker, subject in enumerate(("S0001", "S0002")):
+                with (root / f"pairs_tencode_worker{worker}.csv").open("w", newline="") as handle:
+                    writer = csv.DictWriter(handle, fieldnames=fields)
+                    writer.writeheader()
+                    writer.writerow({
+                        "sample_id": f"{subject}:0",
+                        "representation": "tencode",
+                        "subject_id": subject,
+                        "split": "train",
+                    })
+                with (root / f"reconstruction_manifest_tencode_worker{worker}.csv").open("w", newline="") as handle:
+                    writer = csv.DictWriter(handle, fieldnames=fields)
+                    writer.writeheader()
+                    writer.writerow({
+                        "sample_id": f"{subject}:0:sequence",
+                        "representation": "tencode",
+                        "subject_id": subject,
+                        "split": "train",
+                    })
+
+            old_argv = sys.argv
+            sys.argv = [
+                "merge_facevent_manifests.py", "--input-root", str(root),
+                "--representation", "tencode",
+            ]
+            try:
+                merge_facevent_manifests.main()
+            finally:
+                sys.argv = old_argv
+
+            with (root / "pairs_tencode.csv").open(newline="") as handle:
+                merged = list(csv.DictReader(handle))
+            self.assertEqual(len(merged), 2)
+            self.assertEqual({row["subject_id"] for row in merged}, {"S0001", "S0002"})
+
     def test_create_clip_split_before_representation_generation(self):
         from scripts import create_facevent_splits
 
