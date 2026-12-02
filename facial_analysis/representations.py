@@ -121,11 +121,13 @@ def _latest_event_maps(
             np.zeros(shape, dtype=np.float32),
         )
 
-    # Event windows loaded from HDF5 are normally already time sorted, but the
-    # stable sort also keeps this helper correct for direct NumPy callers. Once
-    # ordered, the final assignment for a flattened pixel is its latest event.
-    order = np.argsort(events[:, 0], kind="stable")
-    ordered = events[order]
+    # Event windows loaded from HDF5 are already time sorted. Avoid sorting
+    # every frame-sized window again; retain the fallback for direct callers
+    # that provide an unsorted NumPy array.
+    if len(events) > 1 and np.any(events[1:, 0] < events[:-1, 0]):
+        ordered = events[np.argsort(events[:, 0], kind="stable")]
+    else:
+        ordered = events
     flat_index = ordered[:, 2].astype(np.int64) * width + ordered[:, 1].astype(np.int64)
     flat_size = height * width
     last_time = np.full(flat_size, -np.inf, dtype=np.float32)

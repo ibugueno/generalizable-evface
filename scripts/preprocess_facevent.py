@@ -224,18 +224,19 @@ def main() -> None:
         with EventWindowReader(event_path) as reader:
             capture.set(cv2.CAP_PROP_POS_FRAMES, frame_start)
             for frame_index in range(frame_start, frame_stop):
-                ok, bgr = capture.read()
-                if not ok:
-                    break
                 start_us = frame_index * 1_000_000.0 / fps
                 end_us = (frame_index + 1) * 1_000_000.0 / fps
                 events = reader.read(start_us, end_us)
-                rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-                rgb_resized = cv2.resize(rgb, (args.output_size, args.output_size), interpolation=cv2.INTER_AREA)
-                gray_resized = cv2.cvtColor(rgb_resized, cv2.COLOR_RGB2GRAY)
 
                 rgb_path = ""
                 gray_path = ""
+                if args.export_rgb_frames or args.export_gray_frames:
+                    ok, bgr = capture.read()
+                    if not ok:
+                        break
+                    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+                    rgb_resized = cv2.resize(rgb, (args.output_size, args.output_size), interpolation=cv2.INTER_AREA)
+                    gray_resized = cv2.cvtColor(rgb_resized, cv2.COLOR_RGB2GRAY)
                 if args.export_rgb_frames:
                     path = _output_path(args.output_root, "rgb_frames", "", clip_key, frame_index, ".png")
                     cv2.imwrite(str(path), cv2.cvtColor(rgb_resized, cv2.COLOR_RGB2BGR))
@@ -263,14 +264,17 @@ def main() -> None:
                         target = _resize_representation(target, args.output_size)
                         path = _output_path(args.output_root, "event_representations", representation, clip_key, frame_index, ".npy")
                         if args.write_event_png:
-                            cv2.imwrite(str(path.with_suffix(".png")), _preview(target, representation))
-                            png_path = str(path.with_suffix(".png").resolve())
+                            preview_path = path.with_suffix(".png")
+                            encoded_ok, encoded = cv2.imencode(".png", _preview(target, representation))
+                            if not encoded_ok:
+                                raise RuntimeError(f"could not encode representation preview {preview_path}")
                             if (
                                 representation == "tencode"
-                                and path.with_suffix(".png").stat().st_size < args.tencode_min_png_bytes
+                                and encoded.nbytes < args.tencode_min_png_bytes
                             ):
-                                path.with_suffix(".png").unlink()
                                 continue
+                            encoded.tofile(str(preview_path))
+                            png_path = str(preview_path.resolve())
                         if args.write_event_representations:
                             np.save(path, target.astype(np.float32))
                             target_path = str(path.resolve())

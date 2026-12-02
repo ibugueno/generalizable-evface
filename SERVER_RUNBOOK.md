@@ -74,9 +74,12 @@ if [[ ! -d "$FACEPTOR_DIR/faceptor_dir/.git" ]]; then
 fi
 
 mkdir -p "$FACEPTOR_DIR/faceptor_dir/output"
-gdown --folder \
-  'https://drive.google.com/drive/folders/1dMuoto2JFGjek74qa-6twQygQcfqLalL' \
-  -O "$FACEPTOR_DIR/faceptor_dir/output"
+if ! find "$FACEPTOR_DIR/faceptor_dir/output" \
+  -type f -name 'checkpoint_rank0_iter_50000.pth.tar' -print -quit | grep -q .; then
+  gdown --folder \
+    'https://drive.google.com/drive/folders/1dMuoto2JFGjek74qa-6twQygQcfqLalL' \
+    -O "$FACEPTOR_DIR/faceptor_dir/output"
+fi
 
 find "$FACEPTOR_DIR/faceptor_dir/output" \
   -type f -name 'checkpoint_rank0_iter_50000.pth.tar' -print
