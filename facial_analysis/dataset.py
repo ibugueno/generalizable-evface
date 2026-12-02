@@ -112,21 +112,32 @@ def _prepare_rgb(frames: list[np.ndarray], image_size: int, sequence_length: int
     return torch.stack(processed)
 
 
+def _resize_target(target: np.ndarray, image_size: int) -> np.ndarray:
+    if target.ndim == 2:
+        target = target[..., None]
+    if target.ndim != 3:
+        raise ValueError(f"target array must be HxW or HxWxC, got {target.shape}")
+    if target.shape[-1] == 1:
+        resized = cv2.resize(target[..., 0].astype(np.float32), (image_size, image_size), interpolation=cv2.INTER_AREA)
+        return resized[..., None]
+    channels = [
+        cv2.resize(target[..., index].astype(np.float32), (image_size, image_size), interpolation=cv2.INTER_AREA)
+        for index in range(target.shape[-1])
+    ]
+    return np.stack(channels, axis=-1)
+
+
 def _load_target(path: Path, image_size: int) -> np.ndarray:
     if path.suffix.lower() == ".npy":
         target = np.load(path, allow_pickle=False)
         target = np.asarray(target)
-        if target.ndim == 3 and target.shape[-1] == 1:
-            target = target[..., 0]
-        if target.ndim != 2:
-            raise ValueError(f"target array must be HxW or HxWx1, got {target.shape}")
-        target = cv2.resize(target.astype(np.float32), (image_size, image_size), interpolation=cv2.INTER_AREA)
-        return np.clip(target, -1.0, 1.0)
+        target = _resize_target(target, image_size)
+        return np.clip(target.astype(np.float32), -1.0, 1.0)
     image = cv2.imread(str(path), cv2.IMREAD_GRAYSCALE)
     if image is None:
         raise RuntimeError(f"could not read target {path}")
     image = cv2.resize(image, (image_size, image_size), interpolation=cv2.INTER_AREA)
-    return image.astype(np.float32) / 127.5 - 1.0
+    return (image.astype(np.float32) / 127.5 - 1.0)[..., None]
 
 
 class FacEventReconstructionDataset(Dataset):
@@ -154,6 +165,7 @@ class FacEventReconstructionDataset(Dataset):
         lads_tau: float | None = None,
         lads_rate_alpha: float = 1.0,
         limit: int | None = None,
+        include_initial_frame: bool = False,
     ):
         self.manifest = Path(manifest).resolve()
         self.base = self.manifest.parent
@@ -173,6 +185,7 @@ class FacEventReconstructionDataset(Dataset):
         self.tbr_bins = tbr_bins
         self.lads_tau = lads_tau
         self.lads_rate_alpha = lads_rate_alpha
+        self.include_initial_frame = include_initial_frame
 
     def __len__(self) -> int:
         return len(self.rows)
@@ -228,10 +241,32 @@ class FacEventReconstructionDataset(Dataset):
                 kwargs["tau"] = self.lads_tau
                 kwargs["rate_alpha"] = self.lads_rate_alpha
             target = make_representation(self.representation, events, height, width, **kwargs)
-            target = cv2.resize(target[..., 0], (self.image_size, self.image_size), interpolation=cv2.INTER_AREA)
+            target = _resize_target(target, self.image_size)
 
-        return {
+        target_tensor = torch.from_numpy(target.copy()).permute(2, 0, 1).float()
+
+        sample = {
             "rgb": rgb,
-            "target": torch.from_numpy(target.copy()).unsqueeze(0).float(),
+            # The final frame is synchronized with the event window. Keep the
+            # temporal context under ``rgb`` for the original reconstruction
+            # baseline while exposing a single RGB target for the event
+            # student.
+            "rgb_target": rgb[-1],
+            "event": target_tensor,
+            "target": target_tensor.clone(),
             "sample_id": row.get("sample_id", str(index)),
+            "clip_key": row.get("clip_key", ""),
+            "frame_index": int(self._number(row, "frame_index", frame_start)),
         }
+        if self.include_initial_frame:
+            # The initial frame is deliberately read from frame zero of the
+            # clip, not from the current event-window position. This gives
+            # frame-conditioned experiments a fixed visual anchor while the
+            # event representation changes over time.
+            initial = _prepare_rgb(
+                _load_rgb_sequence(rgb_path, frame_start=0, frame_count=1),
+                self.image_size,
+                1,
+            )[0]
+            sample["initial_rgb"] = initial
+        return sample

@@ -1,32 +1,33 @@
-# Generalizable Event-Based Facial Perception — first implementation
+# Generalizable Event-Based Facial Perception
 
-This directory contains only the first research task: RGB-to-event
-representation reconstruction. It is separate from eBIRD's reconstruction
-implementation, but follows its practical server conventions: CUDA 12.1,
-PyTorch 2.1.2, one visible GPU, read-only source/data mounts, and writable
-persistent outputs.
+This directory contains the first research task: RGB-teacher to event-student
+pretraining with RGB reconstruction and feature-level knowledge distillation.
+It is separate from eBIRD's reconstruction implementation, but follows its
+practical server conventions: CUDA 12.1, PyTorch 2.1.2, one visible GPU,
+read-only source/data mounts, and writable persistent outputs.
 
-The learning path is:
+The current learning path is:
 
 ```text
-FacEvent RGB frame sequence
+FacEvent event representation (ACC / SAE / TBR / LADS / Tencode / adaptive TS)
           |
           v
-Frozen Faceptor RGB backbone
+Trainable ViT-Small/16 event encoder
           |
           v
-Trainable temporal feature aggregation
+Multiscale DPT-style RGB decoder  ---- RGB L1 loss
           |
           v
-Trainable grayscale reconstruction decoder
-          |
-          v
-ACC / SAE / TBR / LADS target generated from FacEvent events
+Reconstructed RGB
+
+FacEvent RGB frame ---- Frozen Faceptor backbone
+                              |
+                              +---- feature KD ---- ViT-Small event features
 ```
 
-Only the temporal aggregator and decoder are optimized. Faceptor is used as a
-frozen RGB teacher. The `tiny` and `resnet18` teachers exist only for local
-smoke tests; they are not the research configuration.
+Faceptor stays frozen. The event encoder, feature projection and DPT-style
+decoder are optimized jointly. The original RGB-to-event baseline remains
+available through `scripts/train_reconstruction.py` for compatibility.
 
 ## What is implemented
 
@@ -36,16 +37,78 @@ smoke tests; they are not the research configuration.
   streams from a lightweight CSV manifest.
 - `scripts/build_facevent_manifest.py`: creates clip-window rows from the
   FacEvent layout without loading the 472 GB event corpus into memory.
-- `scripts/generate_representations.py`: generates common single-channel
-  `float32` representations for event files.
+- `scripts/generate_representations.py`: generates the supported `float32`
+  event representations, including Tencode and adaptive TimeSurface.
 - `scripts/train_reconstruction.py`: single-GPU reconstruction training with
   checkpoints and train-loss logging.
 - `scripts/predict_reconstruction.py`: writes reconstructed `.npy` files and
   grayscale previews.
+- `facial_analysis.event_encoder`: ViT-Small/16 event encoder, patch-token
+  extraction, and standalone event-teacher save/load.
+- `facial_analysis.dpt_decoder`: multiscale DPT-style RGB reconstruction
+  decoder without adversarial training.
+- `facial_analysis.teacher_student`: joint RGB L1, optional Faceptor
+  perceptual, and feature-level KD losses.
+- `scripts/train_teacher_student.py`: joint event-student pretraining.
+- `scripts/export_event_teacher.py`: exports the event encoder without RGB
+  teacher or reconstruction decoder.
+- `facial_analysis.downstream`: task-head boundaries for future FLL and FER
+  students that consume event-teacher features only.
 
 This first version intentionally does not automatically download, validate,
 split, or copy the complete FacEvent database. The server controls which
 subset is downloaded and where it is stored.
+
+## Train the ViT-Small event student
+
+The teacher-student trainer reuses the same FacEvent CSV manifests and event
+representations as the original baseline. Each dataset sample exposes
+`event`, `rgb_target`, and the original `rgb` temporal context. The event
+representation is the input; the synchronized RGB frame is the reconstruction
+target.
+
+Use the supplied configuration after mounting the official Faceptor source and
+checkpoint:
+
+```bash
+python scripts/train_teacher_student.py \
+  --config configs/teacher_student.yaml \
+  --manifest /app/persistent/preprocessed/facevent_train/reconstruction_manifest_acc.csv \
+  --output-dir /app/persistent/pretraining/event-vit-small-acc
+```
+
+For a code-only smoke test, use the tiny RGB teacher and a short run:
+
+```bash
+python scripts/train_teacher_student.py \
+  --manifest /app/persistent/preprocessed/facevent-smoke/reconstruction_manifest_acc.csv \
+  --output-dir /app/persistent/pretraining/smoke \
+  --representation acc --teacher-type tiny \
+  --image-size 224 --sequence-length 8 \
+  --event-height 640 --event-width 640 \
+  --batch-size 1 --epochs 1 --max-steps-per-epoch 1 \
+  --num-workers 0 --amp --device cuda:0
+```
+
+Losses are controlled independently with `--reconstruction-weight`,
+`--kd-weight`, `--perceptual-weight`, `--disable-reconstruction`, and
+`--disable-kd`. The optional perceptual term uses frozen Faceptor features;
+there is no PatchGAN or adversarial objective.
+
+Each run writes `last.pt`, `best.pt`, `event_teacher.pt`, and
+`best_event_teacher.pt`. The event-teacher files contain only the ViT-Small
+encoder and can be loaded without RGB or Faceptor:
+
+```python
+from facial_analysis.event_encoder import load_event_teacher
+
+teacher = load_event_teacher("/app/persistent/pretraining/event-vit-small-acc/best_event_teacher.pt")
+features = teacher(event_representation)
+```
+
+The downstream FLL/FER interfaces are deliberately limited to feature and
+head boundaries. Their task-specific data, labels, losses, and evaluation are
+not invented in this stage.
 
 ## Download a bounded FacEvent subset
 
@@ -84,21 +147,37 @@ Build from this directory:
 ./build_docker.sh
 ```
 
-Start the container with GPU 0 only:
+On the DGX layout, start the container with GPU 0 only:
 
 ```bash
-GPU_ID=0 \
-FACIAL_ANALYSIS_PERSISTENT_DIR=/server/persistent/facial-analysis \
-FACIAL_ANALYSIS_DATA_DIR=/server/datasets/FacEvent \
-FACIAL_ANALYSIS_FACEPTOR_DIR=/server/models/Faceptor \
-FACEPTOR_CONFIG=/app/faceptor/faceptor_project/expreiments/faceptor/stage_1/configs/your_config.yaml \
 ./run_docker.sh
 ```
 
-`run_docker.sh` maps the host GPU selected by `GPU_ID` to container device 0
-and sets `CUDA_VISIBLE_DEVICES=0`. Keep `GPU_ID=0` for the requested protocol.
-The code and data are read-only; `/app/persistent` is writable for manifests,
-checkpoints, logs, and generated outputs.
+`run_docker.sh` defaults `FACEPTOR_CONFIG` to
+`/app/faceptor/configs/faceptor_base_stage1_224.yaml`, so the explicit
+environment variable is optional when that file is present in the Faceptor
+volume. The default host paths are:
+
+- repository: `/home/ignacio.bugueno/cachefs/event-facial-analysis`
+- raw FacEvent data: `/home/ignacio.bugueno/cachefs/datasets/raw_data/facial-analysis`
+- processed Tencode input: `/home/ignacio.bugueno/cachefs/datasets/processed_data/facial-analysis`
+- outputs: `/home/ignacio.bugueno/cachefs/event-facial-analysis/output`
+
+The container paths are `/app/facial-analysis`,
+`/app/datasets/raw_data/facial-analysis`,
+`/app/datasets/processed_data/facial-analysis`, and `/app/output`,
+respectively. Raw data, processed data, and outputs are writable so the
+container can resume downloads and materialize preprocessing results. The
+output volume is also available as `/app/persistent` for
+compatibility with the existing training commands.
+
+`run_docker.sh` uses `--gpus '"device=0"'`, sets
+`CUDA_VISIBLE_DEVICES=0`, removes the previous container with
+`docker rm -fv`, and starts `ignacio_event_facial_analysis` with a 224 GB
+shared-memory segment. Override the host paths with
+`FACIAL_ANALYSIS_REPO_DIR`, `FACIAL_ANALYSIS_RAW_DATA_DIR`,
+`FACIAL_ANALYSIS_PROCESSED_DATA_DIR`, `FACIAL_ANALYSIS_OUTPUT_DIR`, or
+`FACIAL_ANALYSIS_FACEPTOR_DIR` when needed.
 
 The Faceptor mount must contain the official repository's
 `faceptor_project/core/...` tree. The downloaded Faceptor checkpoint is not
@@ -150,14 +229,14 @@ the 640×640 RGB corpus or materializing millions of event arrays.
 python scripts/preprocess_facevent.py \
   --dataset-root /app/persistent/datasets/FacEvent/naturalistic/train \
   --output-root /app/persistent/preprocessed/facevent_train \
-  --representations acc sae tbr lads \
+  --representations acc sae tbr lads tencode adaptive_time_surface \
   --sequence-length 8
 ```
 
 For a small visual inspection export, add:
 
 ```bash
-  --max-clips 1 --max-frames 128 \
+  --max-clips 1 --max-frames-per-clip 128 \
   --write-event-representations --write-event-png \
   --export-rgb-frames --export-gray-frames
 ```
@@ -172,13 +251,46 @@ python scripts/train_reconstruction.py \
   --config configs/reconstruction.yaml
 ```
 
+## Exclusive subject splits
+
+After preprocessing, create a deterministic subject-disjoint split. The
+default Tencode filter removes rows whose Tencode preview PNG is smaller than
+10 KiB and removes the corresponding RGB/grayscale pair from the manifests;
+the generated files themselves are not deleted.
+
+For the full dataset, `--write-event-png` is sufficient for the 10 KiB filter;
+`--write-event-representations` is optional because training can regenerate
+Tencode directly from each HDF5 time window. RGB remains in the source MP4 and
+grayscale is generated from the synchronized RGB target. Add
+`--export-rgb-frames --export-gray-frames` only when materialized image files
+are explicitly needed.
+
+```bash
+python scripts/split_facevent_manifests.py \
+  --input-root /app/datasets/processed_data/facial-analysis \
+  --output-root /app/datasets/processed_data/facial-analysis \
+  --seed 44 \
+  --train-ratio 0.8 \
+  --val-ratio 0.1 \
+  --test-ratio 0.1 \
+  --tencode-min-png-bytes 10240
+```
+
+This writes `splits/subject_split.csv`, `splits/split_summary.json`, enriched
+manifests with `subject_id` and `split`, and separate
+`*_train.csv`, `*_val.csv`, and `*_test.csv` manifests. A subject is assigned
+to exactly one split, so no temporal window from that subject can cross the
+train/validation/test boundary.
+
 ## Generate representations
 
 Representations can be generated ahead of training, or generated on demand by
 the reconstruction dataset. For bounded NPZ/NPY/text files, the command below
 works directly. For FacEvent HDF5 files, always provide a time window; the
 script refuses an unbounded HDF5 request so it cannot accidentally materialize
-an entire multi-terabyte event stream.
+an entire multi-terabyte event stream. For local smoke exports,
+`--max-frames-per-clip` limits every clip independently, while `--max-frames`
+is a global limit.
 
 ```bash
 python scripts/generate_representations.py \
@@ -187,14 +299,17 @@ python scripts/generate_representations.py \
   --height 640 --width 640 \
   --timestamp-unit us \
   --time-start 0 --time-end 33333 \
-  --representations acc sae tbr lads \
+  --representations acc sae tbr lads tencode adaptive_time_surface \
   --tbr-bins 8 --save-png --recursive
 ```
 
 The supported input formats are `.npz`, `.npy`, `.csv`, `.txt`, `.h5`, and
 `.hdf5`. Matrix files default to `[t, x, y, polarity]`; use `--event-layout`
-for a different four-column order. Outputs are `H x W x 1` float32 `.npy`
-files in `[-1, 1]`, plus optional visualization PNGs.
+for a different four-column order. Legacy representations output `H x W x 1`
+float32 `.npy` files in `[-1, 1]`. Tencode outputs normalized `H x W x 3`
+float32 arrays in `[0, 1]`; adaptive TimeSurface outputs `H x W x 1` arrays
+in `[0, 1]`. PNGs are visualization artifacts: Tencode is written as native
+RGB, while adaptive TimeSurface is colorized with `viridis`.
 
 Representation conventions in this baseline are:
 
@@ -204,6 +319,10 @@ Representation conventions in this baseline are:
 - LADS: event-rate adaptive decay surface. This is the event-rate baseline and
   is isolated in `locally_adaptive_decay_surface` so other LADS strategies can
   be added later.
+- Tencode: latest event polarity in red/blue and normalized event age in
+  green, following Huang et al. (WACV 2023).
+- Adaptive TimeSurface: polarity-agnostic exponential recency with a local
+  event-rate-dependent decay constant; `viridis` is used only for PNG previews.
 
 ## Train with Faceptor
 
@@ -247,6 +366,76 @@ python scripts/train_reconstruction.py \
 ```
 
 ## Reconstruct outputs
+
+## Grayscale reconstruction with Faceptor
+
+The grayscale variant is implemented separately in
+`scripts/train_grayscale_teacher_student.py`. It converts each paired RGB
+target to one luminance channel, repeats that channel to three channels only
+for the frozen Faceptor teacher, and trains a one-channel DPT-style decoder.
+The event student still receives only the event representation. For example:
+
+```bash
+python scripts/train_grayscale_teacher_student.py \
+  --manifest /app/persistent/preprocessed/facevent-full-tencode-ats/pairs_tencode_mono_png10kb.csv \
+  --output-dir /app/persistent/reconstruction/tencode-faceptor-mono-grayscale \
+  --representation tencode \
+  --teacher-type faceptor \
+  --faceptor-factory facial_analysis.faceptor_factory:make_faceptor_backbone \
+  --teacher-checkpoint /app/faceptor/faceptor_dir/output/faceptor/stage_1/train_recog_age_biattr_affect_parsing_align/20231223_234836/checkpoints/checkpoint_rank0_iter_50000.pth.tar \
+  --event-checkpoint /app/persistent/reconstruction/tencode-faceptor-mono-full/best_event_teacher.pt \
+  --image-size 224 --sequence-length 1 \
+  --event-height 640 --event-width 640 \
+  --batch-size 8 --epochs 5 --num-workers 4 \
+  --decoder-channels 256 --learning-rate 1e-4 --weight-decay 0.01 \
+  --reconstruction-weight 1.0 --ssim-weight 0.5 --gradient-weight 0.1 \
+  --kd-weight 0.1 --target-ssim 0.95 --target-psnr 35 --target-l1 0.02 \
+  --amp --device cuda:0
+```
+
+Comparison videos can be generated with
+`scripts/make_grayscale_reconstruction_videos.py`; their layout is
+`events/Tencode | grayscale reconstruction | grayscale target`.
+
+## Frame-conditioned reconstruction variants
+
+The frame-conditioned scripts use the first RGB frame of each clip as a fixed
+visual anchor for every event window. The initial frame is encoded by a small
+CNN and fused with the Tencode ViT features before reconstruction. The two
+separate entry points are:
+
+```bash
+python scripts/train_grayscale_conditioned_teacher_student.py \
+  --manifest /app/persistent/preprocessed/facevent-full-tencode-ats/pairs_tencode_mono_png10kb.csv \
+  --output-dir /app/persistent/reconstruction/tencode-initial-gray-to-gray \
+  --representation tencode --teacher-type faceptor \
+  --faceptor-factory facial_analysis.faceptor_factory:make_faceptor_backbone \
+  --teacher-checkpoint /app/faceptor/faceptor_dir/output/faceptor/stage_1/train_recog_age_biattr_affect_parsing_align/20231223_234836/checkpoints/checkpoint_rank0_iter_50000.pth.tar \
+  --event-checkpoint /app/persistent/reconstruction/tencode-faceptor-mono-full/best_event_teacher.pt \
+  --image-size 224 --sequence-length 1 --event-height 640 --event-width 640 \
+  --batch-size 8 --epochs 5 --num-workers 4 --decoder-channels 256 \
+  --learning-rate 1e-4 --weight-decay 0.01 --reconstruction-weight 1.0 \
+  --ssim-weight 0.5 --gradient-weight 0.1 --kd-weight 0.1 \
+  --amp --device cuda:0
+
+python scripts/train_rgb_conditioned_teacher_student.py \
+  --manifest /app/persistent/preprocessed/facevent-full-tencode-ats/pairs_tencode_mono_png10kb.csv \
+  --output-dir /app/persistent/reconstruction/tencode-initial-rgb-to-rgb \
+  --representation tencode --teacher-type faceptor \
+  --faceptor-factory facial_analysis.faceptor_factory:make_faceptor_backbone \
+  --teacher-checkpoint /app/faceptor/faceptor_dir/output/faceptor/stage_1/train_recog_age_biattr_affect_parsing_align/20231223_234836/checkpoints/checkpoint_rank0_iter_50000.pth.tar \
+  --event-checkpoint /app/persistent/reconstruction/tencode-faceptor-mono-full/best_event_teacher.pt \
+  --image-size 224 --sequence-length 1 --event-height 640 --event-width 640 \
+  --batch-size 8 --epochs 5 --num-workers 4 --decoder-channels 256 \
+  --learning-rate 1e-4 --weight-decay 0.01 --reconstruction-weight 1.0 \
+  --ssim-weight 0.5 --gradient-weight 0.1 --kd-weight 0.1 \
+  --amp --device cuda:0
+```
+
+Their comparison-video entry points are
+`make_grayscale_conditioned_reconstruction_videos.py` and
+`make_rgb_conditioned_reconstruction_videos.py`. The conditioned video layout
+is `events/Tencode | initial frame | reconstruction | target`.
 
 ```bash
 python scripts/predict_reconstruction.py \

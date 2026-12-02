@@ -43,7 +43,7 @@ class PreprocessTests(unittest.TestCase):
                 "preprocess_facevent.py", "--dataset-root", str(Path(directory) / "dataset"),
                 "--output-root", str(output), "--representations", "acc", "--sequence-length", "2",
                 "--output-size", "16", "--max-frames", "2", "--write-event-representations",
-                "--export-rgb-frames", "--export-gray-frames",
+                "--write-event-png", "--export-rgb-frames", "--export-gray-frames",
             ]
             try:
                 preprocess_facevent.main()
@@ -62,6 +62,7 @@ class PreprocessTests(unittest.TestCase):
             self.assertTrue(reconstruction[0]["rgb_path"].endswith("clip_face640.mp4"))
             self.assertTrue(Path(pairs[0]["rgb_path"]).is_file())
             self.assertTrue(Path(pairs[0]["gray_path"]).is_file())
+            self.assertTrue(Path(pairs[0]["png_path"]).is_file())
 
 
 if __name__ == "__main__":

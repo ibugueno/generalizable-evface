@@ -13,8 +13,8 @@ Typical server workflow:
   python scripts/preprocess_facevent.py \
       --dataset-root /app/data/FacEvent/naturalistic/train \
       --output-root /app/persistent/facevent_preprocessed \
-      --representations acc sae tbr lads \
-      --sequence-length 8 --max-clips 1 --max-frames 128
+      --representations acc sae tbr lads tencode adaptive_time_surface \
+      --sequence-length 8 --max-clips 1 --max-frames-per-clip 128
 
 To materialize a small inspection export, add ``--write-event-representations
 --write-event-png --export-rgb-frames --export-gray-frames``.
@@ -106,9 +106,34 @@ def _write_csv(path: Path, rows: list[dict]) -> None:
         writer.writerows(rows)
 
 
-def _preview(array: np.ndarray) -> np.ndarray:
+def _preview(array: np.ndarray, representation: str) -> np.ndarray:
+    """Create a display image without changing the saved representation."""
+
+    if representation == "tencode":
+        rgb = (np.clip(array, 0.0, 1.0) * 255.0).astype(np.uint8)
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     image = array[..., 0] if array.ndim == 3 else array
+    if representation == "adaptive_time_surface":
+        image = (np.clip(image, 0.0, 1.0) * 255.0).astype(np.uint8)
+        return cv2.applyColorMap(image, cv2.COLORMAP_VIRIDIS)
     return ((np.clip(image, -1.0, 1.0) + 1.0) * 127.5).astype(np.uint8)
+
+
+def _resize_representation(array: np.ndarray, output_size: int) -> np.ndarray:
+    """Resize HxW or HxWxC while retaining all representation channels."""
+
+    if array.ndim == 2:
+        array = array[..., None]
+    if array.ndim != 3:
+        raise ValueError(f"representation must be HxW or HxWxC, got {array.shape}")
+    if array.shape[-1] == 1:
+        resized = cv2.resize(array[..., 0], (output_size, output_size), interpolation=cv2.INTER_AREA)
+        return resized[..., None]
+    channels = [
+        cv2.resize(array[..., index], (output_size, output_size), interpolation=cv2.INTER_AREA)
+        for index in range(array.shape[-1])
+    ]
+    return np.stack(channels, axis=-1)
 
 
 def main() -> None:
@@ -123,9 +148,13 @@ def main() -> None:
     parser.add_argument("--start-frame", type=int, default=0)
     parser.add_argument("--max-clips", type=int, default=-1)
     parser.add_argument("--max-frames", type=int, default=-1, help="global frame limit across all clips")
+    parser.add_argument("--max-frames-per-clip", type=int, default=-1, help="frame limit applied independently to each clip")
     parser.add_argument("--tbr-bins", type=int, default=8)
     parser.add_argument("--lads-tau-us", type=float)
     parser.add_argument("--lads-rate-alpha", type=float, default=1.0)
+    parser.add_argument("--adaptive-tau-us", type=float)
+    parser.add_argument("--adaptive-tau-min-us", type=float)
+    parser.add_argument("--adaptive-rate-alpha", type=float, default=1.0)
     parser.add_argument("--write-event-representations", action="store_true")
     parser.add_argument("--write-event-png", action="store_true")
     parser.add_argument("--export-rgb-frames", action="store_true")
@@ -133,6 +162,8 @@ def main() -> None:
     args = parser.parse_args()
     if args.sequence_length <= 0 or args.stride <= 0 or args.output_size <= 0:
         parser.error("sequence length, stride and output size must be positive")
+    if args.max_frames == 0 or args.max_frames_per_clip == 0:
+        parser.error("max-frames and max-frames-per-clip must be positive or -1")
 
     videos = sorted(args.dataset_root.rglob("*_face640.mp4"))
     if args.max_clips >= 0:
@@ -155,7 +186,11 @@ def main() -> None:
         frame_count = int(capture.get(cv2.CAP_PROP_FRAME_COUNT))
         fps = args.fps or float(capture.get(cv2.CAP_PROP_FPS)) or 30.0
         frame_start = min(max(0, args.start_frame), max(0, frame_count - 1))
-        frame_stop = frame_count if args.max_frames < 0 else min(frame_count, frame_start + args.max_frames - processed_frames)
+        frame_stop = frame_count
+        if args.max_frames_per_clip >= 0:
+            frame_stop = min(frame_stop, frame_start + args.max_frames_per_clip)
+        if args.max_frames >= 0:
+            frame_stop = min(frame_stop, frame_start + args.max_frames - processed_frames)
         clip_key = _clip_key(video, args.dataset_root)
         with EventWindowReader(event_path) as reader:
             capture.set(cv2.CAP_PROP_POS_FRAMES, frame_start)
@@ -188,16 +223,23 @@ def main() -> None:
                     if representation == "lads":
                         kwargs["tau"] = args.lads_tau_us
                         kwargs["rate_alpha"] = args.lads_rate_alpha
+                    if representation == "adaptive_time_surface":
+                        kwargs["tau"] = args.adaptive_tau_us
+                        kwargs["tau_min"] = args.adaptive_tau_min_us
+                        kwargs["rate_alpha"] = args.adaptive_rate_alpha
                     target_path = ""
                     if args.write_event_representations or args.write_event_png:
                         target = make_representation(representation, events, reader.height, reader.width, **kwargs)
-                        target = cv2.resize(target[..., 0], (args.output_size, args.output_size), interpolation=cv2.INTER_AREA)[..., None]
+                        target = _resize_representation(target, args.output_size)
                         path = _output_path(args.output_root, "event_representations", representation, clip_key, frame_index, ".npy")
                         if args.write_event_representations:
                             np.save(path, target.astype(np.float32))
                             target_path = str(path.resolve())
                         if args.write_event_png:
-                            cv2.imwrite(str(path.with_suffix(".png")), _preview(target))
+                            cv2.imwrite(str(path.with_suffix(".png")), _preview(target, representation))
+                    png_path = ""
+                    if args.write_event_png:
+                        png_path = str(path.with_suffix(".png").resolve())
 
                     common = {
                         "sample_id": f"{clip_key}:{frame_index}:{representation}",
@@ -210,6 +252,7 @@ def main() -> None:
                         "gray_path": gray_path,
                         "event_path": target_path or str(event_path),
                         "target_path": target_path,
+                        "png_path": png_path,
                         "representation": representation,
                         "frame_index": frame_index,
                         "frame_fps": fps,
@@ -252,6 +295,7 @@ def main() -> None:
         "representations": args.representations,
         "fps_window": "[frame_index / fps, (frame_index + 1) / fps)",
         "processed_frames": processed_frames,
+        "max_frames_per_clip": args.max_frames_per_clip,
         "pairs": len(pair_rows),
         "write_event_representations": args.write_event_representations,
         "export_rgb_frames": args.export_rgb_frames,

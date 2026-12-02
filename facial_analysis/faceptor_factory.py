@@ -9,9 +9,29 @@ backbone, so reconstruction never invokes Faceptor's task heads.
 from __future__ import annotations
 
 import os
+import socket
 from argparse import Namespace
 
 import torch
+
+
+def _ensure_single_process_group() -> None:
+    """Satisfy Faceptor's distributed logging in a one-process run."""
+
+    if not torch.distributed.is_available() or torch.distributed.is_initialized():
+        return
+    # The official Faceptor Config calls dist.get_rank() while printing its
+    # configuration, even when world_size=1. Use an ephemeral local TCP port
+    # and Gloo so the RGB teacher can be constructed without torchrun.
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    torch.distributed.init_process_group(
+        backend="gloo",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=0,
+        world_size=1,
+    )
 
 
 def make_faceptor_backbone(checkpoint_path: str | None = None):
@@ -37,7 +57,15 @@ def make_faceptor_backbone(checkpoint_path: str | None = None):
         load_iter="newest",
         load_ignore=[],
     )
+    _ensure_single_process_group()
     configuration = Config(args, rank=0, local_rank=0, world_size=1)
+    # The released Faceptor stage-1 checkpoint was trained at 512x512 and
+    # contains a 32x32 positional-embedding grid.  FaRLVisualFeatures already
+    # resizes that grid to the actual patch grid during forward, so keep the
+    # native 512 value while loading the checkpoint even when the reconstruction
+    # input is 224x224.
+    if configuration.common.backbone.type == "FaRLVisualFeatures":
+        configuration.common.backbone.kwargs.forced_input_resolution = 512
     backbone = backbone_entry(configuration.common.backbone)
     if checkpoint_path:
         checkpoint = torch.load(checkpoint_path, map_location="cpu")

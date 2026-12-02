@@ -1,0 +1,74 @@
+import csv
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).parents[1]))
+
+
+class SplitManifestTests(unittest.TestCase):
+    def test_subjects_are_exclusive_and_small_tencode_rows_are_removed(self):
+        from scripts import split_facevent_manifests
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            input_root = root / "processed"
+            output_root = root / "processed_split"
+            input_root.mkdir()
+            rows = []
+            for index, subject in enumerate(("S0001", "S0002", "S0003", "S0004")):
+                target = input_root / f"{subject}.npy"
+                target.write_bytes(b"array")
+                target.with_suffix(".png").write_bytes(b"x" * (5000 if subject == "S0004" else 12000))
+                rows.append({
+                    "sample_id": f"0000/0000/V00_{subject}_I00000001_P0001:0:tencode",
+                    "clip_key": f"0000/0000/V00_{subject}_I00000001_P0001_face640",
+                    "target_path": str(target),
+                    "rgb_path": f"{subject}.mp4",
+                    "representation": "tencode",
+                })
+            with (input_root / "pairs_tencode.csv").open("w", newline="") as handle:
+                writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+                writer.writeheader()
+                writer.writerows(rows)
+
+            old_argv = sys.argv
+            sys.argv = [
+                "split_facevent_manifests.py",
+                "--input-root", str(input_root),
+                "--output-root", str(output_root),
+                "--seed", "44",
+                "--train-ratio", "0.5",
+                "--val-ratio", "0.25",
+                "--test-ratio", "0.25",
+            ]
+            try:
+                split_facevent_manifests.main()
+            finally:
+                sys.argv = old_argv
+
+            with (output_root / "pairs_tencode.csv").open(newline="") as handle:
+                enriched = list(csv.DictReader(handle))
+            with (output_root / "splits" / "subject_split.csv").open(newline="") as handle:
+                subject_rows = list(csv.DictReader(handle))
+            summary = json.loads((output_root / "splits" / "split_summary.json").read_text())
+
+            self.assertEqual(len(enriched), 3)
+            self.assertEqual(len(subject_rows), 4)
+            self.assertEqual(summary["manifests"]["pairs_tencode.csv"]["tencode_png_rows_removed"], 1)
+            subjects_by_split = {}
+            for row in subject_rows:
+                subjects_by_split.setdefault(row["split"], set()).add(row["subject_id"])
+            split_values = list(subjects_by_split.values())
+            for left_index, left in enumerate(split_values):
+                for right in split_values[left_index + 1:]:
+                    self.assertTrue(left.isdisjoint(right))
+            self.assertTrue(all(row["subject_id"] in subjects_by_split[row["split"]] for row in enriched))
+            for split in ("train", "val", "test"):
+                self.assertTrue((output_root / f"pairs_tencode_{split}.csv").is_file())
+
+
+if __name__ == "__main__":
+    unittest.main()

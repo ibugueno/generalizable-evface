@@ -35,30 +35,30 @@ def _call_factory(factory, checkpoint: str | None):
     return factory()
 
 
-def _extract_tensor(output: Any) -> torch.Tensor:
+def _extract_tensors(output: Any) -> list[torch.Tensor]:
     if isinstance(output, torch.Tensor):
-        return output
+        return [output]
     if isinstance(output, dict):
-        for key in ("backbone_output", "features", "feature", "embedding", "x"):
-            if key in output:
-                try:
-                    return _extract_tensor(output[key])
-                except TypeError:
-                    pass
-        for value in output.values():
-            try:
-                return _extract_tensor(value)
-            except TypeError:
-                continue
+        tensors = []
+        keys = ("backbone_output", "features", "feature", "embedding", "x")
+        ordered = [output[key] for key in keys if key in output]
+        ordered.extend(value for key, value in output.items() if key not in keys)
+        for value in ordered:
+            tensors.extend(_extract_tensors(value))
+        return tensors
     if isinstance(output, (list, tuple)):
-        # Faceptor's backbone returns feature maps from multiple layers. The
-        # final spatial map is the least surprising default for reconstruction.
-        for value in reversed(output):
-            try:
-                return _extract_tensor(value)
-            except TypeError:
-                continue
-    raise TypeError(f"could not extract a tensor from Faceptor output type {type(output).__name__}")
+        tensors = []
+        for value in output:
+            tensors.extend(_extract_tensors(value))
+        return tensors
+    return []
+
+
+def _extract_tensor(output: Any) -> torch.Tensor:
+    tensors = _extract_tensors(output)
+    if not tensors:
+        raise TypeError(f"could not extract a tensor from Faceptor output type {type(output).__name__}")
+    return tensors[-1]
 
 
 def _to_spatial(features: torch.Tensor) -> torch.Tensor:
@@ -84,7 +84,13 @@ def _to_spatial(features: torch.Tensor) -> torch.Tensor:
 class FaceptorFeatureTeacher(nn.Module):
     """Frozen feature extractor around a user-supplied Faceptor factory."""
 
-    def __init__(self, factory_spec: str, checkpoint: str | None = None):
+    def __init__(
+        self,
+        factory_spec: str,
+        checkpoint: str | None = None,
+        input_mean: tuple[float, float, float] = (0.48145466, 0.4578275, 0.40821073),
+        input_std: tuple[float, float, float] = (0.26862954, 0.26130258, 0.27577711),
+    ):
         super().__init__()
         factory = import_object(factory_spec)
         model = _call_factory(factory, checkpoint)
@@ -92,6 +98,8 @@ class FaceptorFeatureTeacher(nn.Module):
             raise TypeError("Faceptor factory must return torch.nn.Module")
         self.model = model
         self.checkpoint = str(Path(checkpoint).resolve()) if checkpoint else None
+        self.register_buffer("input_mean", torch.tensor(input_mean).view(1, 3, 1, 1), persistent=False)
+        self.register_buffer("input_std", torch.tensor(input_std).view(1, 3, 1, 1), persistent=False)
         for parameter in self.model.parameters():
             parameter.requires_grad_(False)
         self.model.eval()
@@ -103,11 +111,35 @@ class FaceptorFeatureTeacher(nn.Module):
         self.model.eval()
         return self
 
-    def forward(self, images: torch.Tensor) -> torch.Tensor:
+    def _raw_features(self, images: torch.Tensor) -> Any:
+        if images.ndim != 4 or images.shape[1] != 3:
+            raise ValueError(f"Faceptor expects RGB tensors [B,3,H,W], got {tuple(images.shape)}")
+        # FacEvent samples are [0, 1]. Faceptor's dense prediction transform
+        # uses the FaRL/CLIP channel statistics before calling the backbone.
+        images = (images - self.input_mean.to(images)) / self.input_std.to(images)
         if hasattr(self.model, "backbone_module"):
             output = self.model.backbone_module(images)
         elif hasattr(self.model, "forward_features"):
             output = self.model.forward_features(images)
         else:
             output = self.model(images)
-        return _to_spatial(_extract_tensor(output))
+        return output
+
+    def extract_features(self, images: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        """Return all spatial Faceptor backbone features in layer order."""
+
+        features = []
+        for tensor in _extract_tensors(self._raw_features(images)):
+            try:
+                features.append(_to_spatial(tensor))
+            except ValueError:
+                continue
+        if not features:
+            raise TypeError("Faceptor output did not contain spatial feature tensors")
+        return tuple(features)
+
+    def forward_features(self, images: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return self.extract_features(images)
+
+    def forward(self, images: torch.Tensor) -> torch.Tensor:
+        return self.extract_features(images)[-1]

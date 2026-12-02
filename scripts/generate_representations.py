@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Generate ACC, SAE, TBR and/or LADS files from event streams.
+"""Generate event representations from event streams.
 
 Examples inside the container:
 
     python scripts/generate_representations.py \
       --input-root /app/data/events --output-root /app/persistent/representations \
-      --height 640 --width 640 --timestamp-unit us --representations acc sae tbr lads
+      --height 640 --width 640 --timestamp-unit us \
+      --representations tencode adaptive_time_surface
 """
 
 from __future__ import annotations
@@ -25,8 +26,19 @@ from facial_analysis.events import SUPPORTED_SUFFIXES, convert_time, load_events
 from facial_analysis.representations import REPRESENTATIONS, make_representation
 
 
-def _visualization(array: np.ndarray) -> np.ndarray:
+def _visualization(array: np.ndarray, representation: str) -> np.ndarray:
+    """Create a display image without changing the saved numerical array."""
+
+    if representation == "tencode":
+        # Tencode is already an RGB encoding. OpenCV writes BGR images.
+        rgb = (np.clip(array, 0.0, 1.0) * 255.0).astype(np.uint8)
+        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
     image = array[..., 0] if array.ndim == 3 else array
+    if representation == "adaptive_time_surface":
+        # Adaptive TimeSurface is a non-negative recency value; viridis is a
+        # visualization choice and is not applied to the saved tensor.
+        image = (np.clip(image, 0.0, 1.0) * 255.0).astype(np.uint8)
+        return cv2.applyColorMap(image, cv2.COLORMAP_VIRIDIS)
     image = ((np.clip(image, -1.0, 1.0) + 1.0) * 127.5).astype(np.uint8)
     return image
 
@@ -51,6 +63,9 @@ def main() -> None:
     parser.add_argument("--tbr-bins", type=int, default=8)
     parser.add_argument("--lads-tau", type=float)
     parser.add_argument("--lads-rate-alpha", type=float, default=1.0)
+    parser.add_argument("--adaptive-tau", type=float)
+    parser.add_argument("--adaptive-tau-min", type=float)
+    parser.add_argument("--adaptive-rate-alpha", type=float, default=1.0)
     parser.add_argument("--save-png", action="store_true")
     parser.add_argument("--recursive", action="store_true")
     args = parser.parse_args()
@@ -87,13 +102,17 @@ def main() -> None:
             if name == "lads":
                 kwargs["tau"] = args.lads_tau
                 kwargs["rate_alpha"] = args.lads_rate_alpha
+            if name == "adaptive_time_surface":
+                kwargs["tau"] = args.adaptive_tau
+                kwargs["tau_min"] = args.adaptive_tau_min
+                kwargs["rate_alpha"] = args.adaptive_rate_alpha
             image = make_representation(name, selected, args.height, args.width, **kwargs)
             output = args.output_root / name / stem
             output = output.with_suffix(".npy")
             output.parent.mkdir(parents=True, exist_ok=True)
             np.save(output, image.astype(np.float32))
             if args.save_png:
-                cv2.imwrite(str(output.with_suffix(".png")), _visualization(image))
+                cv2.imwrite(str(output.with_suffix(".png")), _visualization(image, name))
             outputs[name] = str(output)
         manifest.append({"input": str(path), "outputs": outputs, "events": int(len(selected))})
 

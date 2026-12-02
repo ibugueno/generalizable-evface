@@ -25,17 +25,37 @@ class RepresentationTests(unittest.TestCase):
         )
 
     def test_all_representations_have_common_shape_and_range(self):
-        for name in ("acc", "sae", "tbr", "lads"):
+        for name in ("acc", "sae", "tbr", "lads", "adaptive_time_surface", "tencode"):
             kwargs = {"time_start": 0.0, "time_end": 0.1}
             if name == "tbr":
                 kwargs["bins"] = 4
             if name == "lads":
                 kwargs["rate_alpha"] = 1.0
+            if name == "adaptive_time_surface":
+                kwargs["rate_alpha"] = 1.0
             value = make_representation(name, self.events, 8, 10, **kwargs)
-            self.assertEqual(value.shape, (8, 10, 1), name)
+            expected_channels = 3 if name == "tencode" else 1
+            self.assertEqual(value.shape, (8, 10, expected_channels), name)
             self.assertEqual(value.dtype, np.float32)
             self.assertGreaterEqual(value.min(), -1.0)
             self.assertLessEqual(value.max(), 1.0)
+
+    def test_tencode_keeps_polarity_and_normalized_age(self):
+        value = make_representation("tencode", self.events, 8, 10, time_start=0.0, time_end=0.1)
+        # Pixel (1, 1) has a latest negative event at t=.02. Its age is
+        # (tmax=.06 - .02) / window=.1 = .4.
+        np.testing.assert_allclose(value[1, 1], [0.0, 0.4, 1.0], atol=1e-6)
+        # Pixel (3, 3) has the latest positive event and therefore age zero.
+        np.testing.assert_allclose(value[3, 3], [1.0, 0.0, 0.0], atol=1e-6)
+
+    def test_adaptive_time_surface_is_nonnegative_and_decays(self):
+        value = make_representation(
+            "adaptive_time_surface", self.events, 8, 10,
+            time_start=0.0, time_end=0.1, tau=0.05, tau_min=0.005,
+        )
+        self.assertEqual(value.shape, (8, 10, 1))
+        self.assertGreater(value[3, 3, 0], value[2, 2, 0])
+        self.assertEqual(value[0, 0, 0], 0.0)
 
     def test_npz_loader(self):
         with tempfile.TemporaryDirectory() as directory:

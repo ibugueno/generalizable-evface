@@ -40,6 +40,9 @@ class TinyRGBTeacher(nn.Module):
     def forward(self, images: torch.Tensor) -> torch.Tensor:
         return self.features(images)
 
+    def extract_features(self, images: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return (self.features(images),)
+
 
 class ResNet18Teacher(nn.Module):
     """Frozen torchvision ResNet-18 feature map for controlled smoke runs."""
@@ -68,18 +71,28 @@ class ResNet18Teacher(nn.Module):
     def forward(self, images: torch.Tensor) -> torch.Tensor:
         return self.features(images)
 
+    def extract_features(self, images: torch.Tensor) -> tuple[torch.Tensor, ...]:
+        return (self.features(images),)
+
 
 def build_rgb_teacher(
     teacher_type: str,
     *,
     checkpoint: str | None = None,
     faceptor_factory: str | None = None,
+    faceptor_mean: tuple[float, float, float] = (0.48145466, 0.4578275, 0.40821073),
+    faceptor_std: tuple[float, float, float] = (0.26862954, 0.26130258, 0.27577711),
 ) -> nn.Module:
     teacher_type = teacher_type.lower()
     if teacher_type == "faceptor":
         if not faceptor_factory:
             raise ValueError("--faceptor-factory is required when --teacher-type=faceptor")
-        return FaceptorFeatureTeacher(faceptor_factory, checkpoint)
+        return FaceptorFeatureTeacher(
+            faceptor_factory,
+            checkpoint,
+            input_mean=faceptor_mean,
+            input_std=faceptor_std,
+        )
     if teacher_type == "resnet18":
         return ResNet18Teacher(checkpoint)
     if teacher_type == "tiny":

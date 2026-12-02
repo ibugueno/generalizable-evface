@@ -1,9 +1,12 @@
-"""Single-channel grayscale event representations.
+"""Event-stream representations used by the facial-perception pipeline.
 
-All functions return ``float32`` arrays with shape ``(H, W, 1)``. Values are
-kept in ``[-1, 1]`` so that the reconstruction target has one common range.
-The definitions are intentionally explicit and configurable; they are a first
-baseline, not a claim that every paper's implementation is identical.
+Most legacy representations return ``float32`` arrays with shape ``(H, W, 1)``
+and values in ``[-1, 1]``. Tencode is the exception: it returns a normalized
+RGB-like ``float32`` array with shape ``(H, W, 3)`` and values in ``[0, 1]``.
+
+The implementations are intentionally explicit and configurable. In
+particular, ``adaptive_time_surface`` uses a local event-rate decay strategy;
+the raw event stream and the selected time window remain the source of truth.
 """
 
 from __future__ import annotations
@@ -103,6 +106,122 @@ def surface_of_active_events(
     return _finish(surface)
 
 
+def _latest_event_maps(
+    events: np.ndarray,
+    height: int,
+    width: int,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Return latest timestamp, latest polarity, and event count per pixel."""
+
+    if not len(events):
+        shape = (height, width)
+        return (
+            np.full(shape, -np.inf, dtype=np.float32),
+            np.zeros(shape, dtype=np.float32),
+            np.zeros(shape, dtype=np.float32),
+        )
+
+    # Event windows loaded from HDF5 are normally already time sorted, but the
+    # stable sort also keeps this helper correct for direct NumPy callers. Once
+    # ordered, the final assignment for a flattened pixel is its latest event.
+    order = np.argsort(events[:, 0], kind="stable")
+    ordered = events[order]
+    flat_index = ordered[:, 2].astype(np.int64) * width + ordered[:, 1].astype(np.int64)
+    flat_size = height * width
+    last_time = np.full(flat_size, -np.inf, dtype=np.float32)
+    last_polarity = np.zeros(flat_size, dtype=np.float32)
+    last_time[flat_index] = ordered[:, 0]
+    last_polarity[flat_index] = np.where(ordered[:, 3] > 0, 1.0, -1.0)
+    counts = np.bincount(flat_index, minlength=flat_size).astype(np.float32, copy=False)
+    return last_time.reshape(height, width), last_polarity.reshape(height, width), counts.reshape(height, width)
+
+
+def tencode(
+    events: np.ndarray,
+    height: int,
+    width: int,
+    *,
+    time_start: float | None = None,
+    time_end: float | None = None,
+) -> np.ndarray:
+    """Tencode: polarity and timestamp encoded into a three-channel frame.
+
+    This follows Huang et al. (WACV 2023). For the latest event at each pixel,
+    positive polarity maps to ``[1, age, 0]`` and negative polarity maps to
+    ``[0, age, 1]``. ``age`` is normalized by the complete temporal window,
+    not by the span between the first and last observed events. Arrays are
+    normalized to ``[0, 1]``; visualization code can multiply by 255.
+    """
+
+    events = _validate(events, height, width)
+    start, end = _time_bounds(events, time_start, time_end)
+    if not len(events):
+        return np.zeros((height, width, 3), dtype=np.float32)
+
+    last_time, last_polarity, _ = _latest_event_maps(events, height, width)
+    valid = np.isfinite(last_time)
+    t_max = float(np.max(events[:, 0]))
+    age = np.clip((t_max - last_time) / max(end - start, 1e-6), 0.0, 1.0)
+    encoded = np.zeros((height, width, 3), dtype=np.float32)
+    encoded[..., 1] = np.where(valid, age, 0.0)
+    encoded[..., 0] = np.where(valid & (last_polarity > 0), 1.0, 0.0)
+    encoded[..., 2] = np.where(valid & (last_polarity < 0), 1.0, 0.0)
+    return encoded
+
+
+def adaptive_time_surface(
+    events: np.ndarray,
+    height: int,
+    width: int,
+    *,
+    tau: float | None = None,
+    tau_min: float | None = None,
+    rate_alpha: float = 1.0,
+    time_start: float | None = None,
+    time_end: float | None = None,
+) -> np.ndarray:
+    """Adaptive TimeSurface with a local event-rate decay constant.
+
+    The surface is ``exp(-age / tau(x, y))`` and is polarity-agnostic, matching
+    the timestamp surface commonly visualized with ``viridis``. The local
+    decay is faster in dense regions and slower in sparse regions. The
+    reference rate is the median nonzero pixel rate in the current window;
+    ``tau_min`` bounds the adaptive decay from below. Empty pixels are zero.
+
+    This is the event-rate adaptive variant used for the first implementation.
+    It is deliberately separate from the signed LADS baseline, which preserves
+    polarity in a single channel.
+    """
+
+    if rate_alpha < 0:
+        raise ValueError("adaptive TimeSurface rate_alpha must be non-negative")
+    events = _validate(events, height, width)
+    start, end = _time_bounds(events, time_start, time_end)
+    duration = max(end - start, 1e-6)
+    if tau is None:
+        tau = duration / 5.0
+    if tau <= 0:
+        raise ValueError("adaptive TimeSurface tau must be positive")
+    if tau_min is None:
+        tau_min = float(tau) / 10.0
+    if tau_min <= 0:
+        raise ValueError("adaptive TimeSurface tau_min must be positive")
+
+    last_time, _, counts = _latest_event_maps(events, height, width)
+    valid = np.isfinite(last_time)
+    rates = counts[valid] / duration
+    reference_rate = float(np.median(rates)) if len(rates) else 1.0
+    relative_rate = np.ones_like(counts, dtype=np.float32)
+    relative_rate[valid] = rates / max(reference_rate, 1e-6)
+    # Bound the rate ratio so an isolated noisy pixel cannot collapse tau.
+    relative_rate = np.clip(relative_rate, 0.25, 4.0)
+    local_tau = float(tau) / np.power(relative_rate, float(rate_alpha))
+    local_tau = np.maximum(local_tau, float(tau_min))
+    age = np.maximum(0.0, end - last_time)
+    surface = np.where(valid, np.exp(-age / local_tau), 0.0)
+    return np.clip(surface.astype(np.float32), 0.0, 1.0)[..., None]
+
+
 def temporal_binary_representation(
     events: np.ndarray,
     height: int,
@@ -189,6 +308,8 @@ REPRESENTATIONS: dict[str, Callable[..., np.ndarray]] = {
     "sae": surface_of_active_events,
     "tbr": temporal_binary_representation,
     "lads": locally_adaptive_decay_surface,
+    "tencode": tencode,
+    "adaptive_time_surface": adaptive_time_surface,
 }
 
 
