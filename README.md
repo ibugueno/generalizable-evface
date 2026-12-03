@@ -52,6 +52,8 @@ available through `scripts/train_reconstruction.py` for compatibility.
 - `facial_analysis.teacher_student`: joint RGB L1, optional Faceptor
   perceptual, and feature-level KD losses.
 - `scripts/train_teacher_student.py`: joint event-student pretraining.
+- `scripts/cache_rgb_frames.py`: sequentially caches resized RGB clips as
+  memory-mapped NPY arrays so training does not seek the source MP4 per row.
 - `scripts/export_event_teacher.py`: exports the event encoder without RGB
   teacher or reconstruction decoder.
 - `facial_analysis.downstream`: task-head boundaries for future FLL and FER

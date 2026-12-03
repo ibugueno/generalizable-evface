@@ -230,7 +230,48 @@ synchronized RGB frame during training. Samples with Tencode PNGs smaller than
 10 KiB, together with their RGB/grayscale pair rows, are discarded. PNG files
 are not saved; the accepted `.npy` files are the training inputs.
 
-## 7. Train the Tencode-to-RGB event student
+## 7. Cache RGB frames before full training
+
+The event inputs are already cached as Tencode NPY files, but the original
+manifest still points to MP4 files for the RGB targets. Reading one random MP4
+frame per training row is very slow. Cache each resized RGB video once and
+train from the memory-mapped RGB manifest instead. This does not recompute or
+rewrite the Tencode files.
+
+Run this inside Docker for the training split:
+
+```bash
+python scripts/cache_rgb_frames.py \
+  --manifest /app/datasets/processed_data/facial-analysis/train/reconstruction_manifest_tencode.csv \
+  --cache-root /app/datasets/processed_data/facial-analysis/train/rgb_cache_224 \
+  --output-manifest /app/datasets/processed_data/facial-analysis/train/reconstruction_manifest_tencode_rgbcache.csv \
+  --image-size 224 \
+  --num-workers 16
+```
+
+The cache is stored as one uncompressed NPY array per source clip, and the
+manifest is rewritten to point to those arrays. Check its size and row count:
+
+```bash
+du -sh /app/datasets/processed_data/facial-analysis/train/rgb_cache_224
+wc -l /app/datasets/processed_data/facial-analysis/train/reconstruction_manifest_tencode_rgbcache.csv
+```
+
+The cache can also be generated for `test` before exporting videos:
+
+```bash
+python scripts/cache_rgb_frames.py \
+  --manifest /app/datasets/processed_data/facial-analysis/test/reconstruction_manifest_tencode.csv \
+  --cache-root /app/datasets/processed_data/facial-analysis/test/rgb_cache_224 \
+  --output-manifest /app/datasets/processed_data/facial-analysis/test/reconstruction_manifest_tencode_rgbcache.csv \
+  --image-size 224 \
+  --num-workers 16
+```
+
+The training command below starts with batch size 8 for a 32 GB GPU. If CUDA
+reports out-of-memory, keep the RGB cache and rerun with `--batch-size 4`.
+
+## 8. Train the Tencode-to-RGB event student
 
 The RGB Faceptor teacher is frozen. The event ViT-Small/16 student and RGB
 decoder are trainable. This is the mono-frame version: one Tencode window is
@@ -253,7 +294,7 @@ test -f "$FACEPTOR_CONFIG"
 test -s /app/faceptor/faceptor_dir/pretrain/FaRL-Base-Patch16-LAIONFace20M-ep64.pth
 
 python scripts/train_teacher_student.py \
-  --manifest "$PROCESSED_ROOT/train/reconstruction_manifest_tencode.csv" \
+  --manifest "$PROCESSED_ROOT/train/reconstruction_manifest_tencode_rgbcache.csv" \
   --output-dir /app/output/pretraining/tencode-faceptor-20ep \
   --representation tencode \
   --teacher-type faceptor \
@@ -264,9 +305,9 @@ python scripts/train_teacher_student.py \
   --event-height 640 \
   --event-width 640 \
   --timestamp-unit us \
-  --batch-size 1 \
+  --batch-size 8 \
   --epochs 20 \
-  --num-workers 8 \
+  --num-workers 16 \
   --learning-rate 1e-4 \
   --weight-decay 0.05 \
   --reconstruction-weight 1.0 \
@@ -278,6 +319,7 @@ python scripts/train_teacher_student.py \
   --target-l1 0.05 \
   --amp \
   --device cuda:0
+
 ```
 
 Training artifacts are written to:
@@ -291,7 +333,7 @@ The trainer writes `best.pt`, `last.pt`, `best_event_teacher.pt`, and
 this proof-of-concept run trains on the selected training subjects; the
 validation and test manifests remain available for later evaluation.
 
-## 8. Check metrics and export test videos
+## 9. Check metrics and export test videos
 
 After training finishes, inspect the recorded metrics:
 
@@ -306,7 +348,7 @@ with the layout `events | reconstruction | RGB target`:
 ```bash
 python scripts/make_reconstruction_videos.py \
   --checkpoint /app/output/pretraining/tencode-faceptor-20ep/best.pt \
-  --manifest /app/datasets/processed_data/facial-analysis/test/reconstruction_manifest_tencode.csv \
+  --manifest /app/datasets/processed_data/facial-analysis/test/reconstruction_manifest_tencode_rgbcache.csv \
   --output-dir /app/output/pretraining/tencode-faceptor-20ep/test-videos \
   --device cuda:0 \
   --batch-size 1 \

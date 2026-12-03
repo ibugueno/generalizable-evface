@@ -17,6 +17,7 @@ from .representations import make_representation
 
 IMAGE_SUFFIXES = {".jpg", ".jpeg", ".png", ".bmp", ".webp"}
 VIDEO_SUFFIXES = {".mp4", ".avi", ".mov", ".mkv"}
+_RGB_MEMMAPS: dict[str, np.ndarray] = {}
 
 
 def _resolve(base: Path, value: str) -> Path:
@@ -67,7 +68,14 @@ def _load_rgb_sequence(path: Path, frame_start: int = 0, frame_count: int | None
     if path.suffix.lower() in VIDEO_SUFFIXES:
         return _read_video(path, frame_start, frame_count)
     if path.suffix.lower() == ".npy":
-        array = np.load(path, allow_pickle=False)
+        # RGB cache files are uncompressed NPY arrays. Memory mapping lets a
+        # training sample read only its requested frame instead of loading an
+        # entire clip into each DataLoader worker.
+        cache_key = str(path)
+        array = _RGB_MEMMAPS.get(cache_key)
+        if array is None:
+            array = np.load(path, allow_pickle=False, mmap_mode="r")
+            _RGB_MEMMAPS[cache_key] = array
     elif path.suffix.lower() == ".npz":
         with np.load(path, allow_pickle=False) as archive:
             key = next((candidate for candidate in ("frames", "images", "rgb") if candidate in archive.files), archive.files[0])
