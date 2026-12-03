@@ -29,6 +29,7 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path)
     parser.add_argument("--manifest")
+    parser.add_argument("--eval-manifest")
     parser.add_argument("--output-dir")
     parser.add_argument("--representation", choices=("acc", "sae", "tbr", "lads", "tencode"))
     parser.add_argument("--image-size", type=int)
@@ -87,7 +88,7 @@ def _load_config(args: argparse.Namespace) -> dict:
     merged = dict(source)
     merged.update(source.get("training", {}))
     names = (
-        "manifest", "output_dir", "representation", "image_size", "sequence_length",
+        "manifest", "eval_manifest", "output_dir", "representation", "image_size", "sequence_length",
         "event_height", "event_width", "timestamp_unit", "event_layout", "tbr_bins",
         "lads_tau", "lads_rate_alpha", "teacher_type", "teacher_checkpoint",
         "faceptor_factory", "faceptor_mean", "faceptor_std", "event_checkpoint",
@@ -188,6 +189,7 @@ def main() -> None:
     output_dir = Path(config["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
     config["eval_limit"] = args.eval_limit
+    config["eval_manifest"] = config.get("eval_manifest") or config["manifest"]
     (output_dir / "config.json").write_text(json.dumps({**config, "device": str(device)}, indent=2) + "\n")
 
     dataset = FacEventReconstructionDataset(
@@ -201,11 +203,11 @@ def main() -> None:
         pin_memory=device.type == "cuda", persistent_workers=config["num_workers"] > 0,
     )
     evaluation_loader = loader
-    if args.eval_limit is not None:
-        if args.eval_limit <= 0:
+    if config["eval_manifest"] != config["manifest"] or args.eval_limit is not None:
+        if args.eval_limit is not None and args.eval_limit <= 0:
             raise SystemExit("--eval-limit must be positive when provided")
         evaluation_dataset = FacEventReconstructionDataset(
-            config["manifest"], image_size=config["image_size"], sequence_length=config["sequence_length"],
+            config["eval_manifest"], image_size=config["image_size"], sequence_length=config["sequence_length"],
             representation=config["representation"], event_height=config["event_height"],
             event_width=config["event_width"], timestamp_unit=config["timestamp_unit"],
             event_layout=config["event_layout"], tbr_bins=config["tbr_bins"],

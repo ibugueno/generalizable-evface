@@ -81,6 +81,8 @@ def main() -> None:
 
     output_dir = Path(config["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
+    config["eval_limit"] = args.eval_limit
+    config["eval_manifest"] = config.get("eval_manifest") or config["manifest"]
     (output_dir / "config.json").write_text(json.dumps({**config, "device": str(device)}, indent=2) + "\n")
 
     dataset = FacEventReconstructionDataset(
@@ -93,6 +95,21 @@ def main() -> None:
         dataset, batch_size=config["batch_size"], shuffle=True, num_workers=config["num_workers"],
         pin_memory=device.type == "cuda", persistent_workers=config["num_workers"] > 0,
     )
+    evaluation_loader = loader
+    if config["eval_manifest"] != config["manifest"] or args.eval_limit is not None:
+        evaluation_dataset = FacEventReconstructionDataset(
+            config["eval_manifest"], image_size=config["image_size"], sequence_length=config["sequence_length"],
+            representation=config["representation"], event_height=config["event_height"],
+            event_width=config["event_width"], timestamp_unit=config["timestamp_unit"],
+            event_layout=config["event_layout"], tbr_bins=config["tbr_bins"],
+            lads_tau=config["lads_tau"], lads_rate_alpha=config["lads_rate_alpha"],
+            limit=args.eval_limit,
+        )
+        evaluation_loader = DataLoader(
+            evaluation_dataset, batch_size=config["batch_size"], shuffle=False,
+            num_workers=min(config["num_workers"], 4), pin_memory=device.type == "cuda",
+            persistent_workers=config["num_workers"] > 0,
+        )
 
     teacher = build_rgb_teacher(
         config["teacher_type"],
@@ -180,7 +197,7 @@ def main() -> None:
             if samples == 0:
                 raise RuntimeError("no training batches were processed")
             averages = {name: value / samples for name, value in totals.items()}
-            evaluation = _evaluate_reconstruction(model, loader, device)
+            evaluation = _evaluate_reconstruction(model, evaluation_loader, device)
             writer.writerow({
                 "epoch": epoch,
                 "train_loss": averages["total"],

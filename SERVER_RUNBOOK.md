@@ -268,12 +268,56 @@ python scripts/cache_rgb_frames.py \
   --num-workers 16
 ```
 
-The training command below starts with batch size 32 for a 32 GB GPU and
-evaluates 10,000 samples per epoch. This avoids a second full pass over all
-1.78 million training rows. If CUDA reports out-of-memory, keep the RGB cache
-and rerun with `--batch-size 16`.
+Generate the validation RGB cache before creating the fixed evaluation
+manifest:
 
-## 8. Train the Tencode-to-RGB event student
+```bash
+python scripts/cache_rgb_frames.py \
+  --manifest /app/datasets/processed_data/facial-analysis/val/reconstruction_manifest_tencode.csv \
+  --cache-root /app/datasets/processed_data/facial-analysis/val/rgb_cache_224 \
+  --output-manifest /app/datasets/processed_data/facial-analysis/val/reconstruction_manifest_tencode_rgbcache.csv \
+  --image-size 224 \
+  --num-workers 16
+```
+
+The four training commands below use batch size 128 for a 32 GB GPU and the
+same fixed 10% validation manifest for every epoch. If CUDA reports
+out-of-memory, reduce the batch size to 64.
+
+## 8. Create fixed 10% train/evaluation manifests
+
+The sampler selects 10% of each clip with a fixed seed. The resulting rows are
+fixed across all epochs and all four methods, so their metrics are directly
+comparable. The validation subjects remain separate from training subjects.
+
+```bash
+TRAIN_FULL=/app/datasets/processed_data/facial-analysis/train/reconstruction_manifest_tencode_rgbcache.csv
+VAL_FULL=/app/datasets/processed_data/facial-analysis/val/reconstruction_manifest_tencode_rgbcache.csv
+TEST_FULL=/app/datasets/processed_data/facial-analysis/test/reconstruction_manifest_tencode_rgbcache.csv
+TRAIN_10=/app/datasets/processed_data/facial-analysis/train/reconstruction_manifest_tencode_rgbcache_10pct.csv
+VAL_10=/app/datasets/processed_data/facial-analysis/val/reconstruction_manifest_tencode_rgbcache_10pct.csv
+TEST_10=/app/datasets/processed_data/facial-analysis/test/reconstruction_manifest_tencode_rgbcache_10pct.csv
+
+python scripts/sample_manifest.py \
+  --input-manifest "$TRAIN_FULL" \
+  --output-manifest "$TRAIN_10" \
+  --fraction 0.1 \
+  --seed 44
+
+python scripts/sample_manifest.py \
+  --input-manifest "$VAL_FULL" \
+  --output-manifest "$VAL_10" \
+  --fraction 0.1 \
+  --seed 44
+
+python scripts/sample_manifest.py \
+  --input-manifest "$TEST_FULL" \
+  --output-manifest "$TEST_10" \
+  --fraction 0.1 \
+  --seed 44
+```
+
+## 9. Train the four reconstruction methods
 
 The RGB Faceptor teacher is frozen. The event ViT-Small/16 student and RGB
 decoder are trainable. This is the mono-frame version: one Tencode window is
@@ -294,41 +338,103 @@ FACEPTOR_CHECKPOINT="$(find /app/faceptor/faceptor_dir/output \
 test -f "$FACEPTOR_CHECKPOINT"
 test -f "$FACEPTOR_CONFIG"
 test -s /app/faceptor/faceptor_dir/pretrain/FaRL-Base-Patch16-LAIONFace20M-ep64.pth
+test -f "$TRAIN_10"
+test -f "$VAL_10"
+test -f "$TEST_10"
+```
 
-python scripts/train_teacher_student.py \
-  --manifest "$PROCESSED_ROOT/train/reconstruction_manifest_tencode_rgbcache.csv" \
-  --output-dir /app/output/pretraining/tencode-faceptor-20ep \
+Run these four jobs one at a time on GPU 0. They share the same fixed 10%
+train/evaluation manifests and differ only in the target and optional initial
+frame condition.
+
+### Events → grayscale
+
+```bash
+python scripts/train_grayscale_teacher_student.py \
+  --manifest "$TRAIN_10" \
+  --eval-manifest "$VAL_10" \
+  --output-dir /app/output/pretraining/tencode-events-gray-10pct \
   --representation tencode \
   --teacher-type faceptor \
   --teacher-checkpoint "$FACEPTOR_CHECKPOINT" \
   --faceptor-factory facial_analysis.faceptor_factory:make_faceptor_backbone \
-  --image-size 224 \
-  --sequence-length 1 \
-  --event-height 640 \
-  --event-width 640 \
-  --timestamp-unit us \
-  --batch-size 32 \
-  --epochs 20 \
-  --num-workers 16 \
-  --learning-rate 1e-4 \
-  --weight-decay 0.05 \
-  --reconstruction-weight 1.0 \
-  --kd-weight 1.0 \
-  --ssim-weight 0.5 \
-  --gradient-weight 0.1 \
-  --target-ssim 0.90 \
-  --target-psnr 25 \
-  --target-l1 0.05 \
-  --eval-limit 10000 \
-  --amp \
-  --device cuda:0
-
+  --image-size 224 --sequence-length 1 \
+  --event-height 640 --event-width 640 --timestamp-unit us \
+  --batch-size 128 --epochs 20 --num-workers 16 \
+  --learning-rate 1e-4 --weight-decay 0.05 \
+  --reconstruction-weight 1.0 --kd-weight 1.0 \
+  --ssim-weight 0.5 --gradient-weight 0.1 \
+  --target-ssim 0.90 --target-psnr 25 --target-l1 0.05 \
+  --amp --device cuda:0
 ```
 
-Training artifacts are written to:
+### Events + initial grayscale frame → grayscale
+
+```bash
+python scripts/train_grayscale_conditioned_teacher_student.py \
+  --manifest "$TRAIN_10" \
+  --eval-manifest "$VAL_10" \
+  --output-dir /app/output/pretraining/tencode-events-initial-gray-to-gray-10pct \
+  --representation tencode --frame-mode grayscale --target-mode grayscale \
+  --teacher-type faceptor \
+  --teacher-checkpoint "$FACEPTOR_CHECKPOINT" \
+  --faceptor-factory facial_analysis.faceptor_factory:make_faceptor_backbone \
+  --image-size 224 --sequence-length 1 \
+  --event-height 640 --event-width 640 --timestamp-unit us \
+  --batch-size 128 --epochs 20 --num-workers 16 \
+  --learning-rate 1e-4 --weight-decay 0.05 \
+  --reconstruction-weight 1.0 --kd-weight 1.0 \
+  --ssim-weight 0.5 --gradient-weight 0.1 \
+  --target-ssim 0.90 --target-psnr 25 --target-l1 0.05 \
+  --amp --device cuda:0
+```
+
+### Events → RGB
+
+```bash
+python scripts/train_teacher_student.py \
+  --manifest "$TRAIN_10" \
+  --eval-manifest "$VAL_10" \
+  --output-dir /app/output/pretraining/tencode-events-to-rgb-10pct \
+  --representation tencode \
+  --teacher-type faceptor \
+  --teacher-checkpoint "$FACEPTOR_CHECKPOINT" \
+  --faceptor-factory facial_analysis.faceptor_factory:make_faceptor_backbone \
+  --image-size 224 --sequence-length 1 \
+  --event-height 640 --event-width 640 --timestamp-unit us \
+  --batch-size 128 --epochs 20 --num-workers 16 \
+  --learning-rate 1e-4 --weight-decay 0.05 \
+  --reconstruction-weight 1.0 --kd-weight 1.0 \
+  --ssim-weight 0.5 --gradient-weight 0.1 \
+  --target-ssim 0.90 --target-psnr 25 --target-l1 0.05 \
+  --amp --device cuda:0
+```
+
+### Events + initial RGB frame → RGB
+
+```bash
+python scripts/train_rgb_conditioned_teacher_student.py \
+  --manifest "$TRAIN_10" \
+  --eval-manifest "$VAL_10" \
+  --output-dir /app/output/pretraining/tencode-events-initial-rgb-to-rgb-10pct \
+  --representation tencode --frame-mode rgb --target-mode rgb \
+  --teacher-type faceptor \
+  --teacher-checkpoint "$FACEPTOR_CHECKPOINT" \
+  --faceptor-factory facial_analysis.faceptor_factory:make_faceptor_backbone \
+  --image-size 224 --sequence-length 1 \
+  --event-height 640 --event-width 640 --timestamp-unit us \
+  --batch-size 128 --epochs 20 --num-workers 16 \
+  --learning-rate 1e-4 --weight-decay 0.05 \
+  --reconstruction-weight 1.0 --kd-weight 1.0 \
+  --ssim-weight 0.5 --gradient-weight 0.1 \
+  --target-ssim 0.90 --target-psnr 25 --target-l1 0.05 \
+  --amp --device cuda:0
+```
+
+Training artifacts are written to separate directories under:
 
 ```text
-/home/ignacio.bugueno/cachefs/event-facial-analysis/output/pretraining/tencode-faceptor-20ep
+/home/ignacio.bugueno/cachefs/event-facial-analysis/output/pretraining/
 ```
 
 The trainer writes `best.pt`, `last.pt`, `best_event_teacher.pt`, and
@@ -336,23 +442,24 @@ The trainer writes `best.pt`, `last.pt`, `best_event_teacher.pt`, and
 this proof-of-concept run trains on the selected training subjects; the
 validation and test manifests remain available for later evaluation.
 
-## 9. Check metrics and export test videos
+## 10. Check metrics and export test videos
 
 After training finishes, inspect the recorded metrics:
 
 ```bash
-tail -n 5 /app/output/pretraining/tencode-faceptor-20ep/train_metrics.csv
+tail -n 5 /app/output/pretraining/tencode-events-to-rgb-10pct/train_metrics.csv
 ```
 
-The trainer evaluates on the training manifest because this is the
-two-subject overfitting experiment. To generate the final held-out test videos
-with the layout `events | reconstruction | RGB target`:
+The trainer evaluates on the fixed 10% validation manifest. To generate final
+held-out test videos with the layout `events | reconstruction | RGB target`,
+first create the test RGB cache if it has not been generated, then use the
+RGB event-only checkpoint:
 
 ```bash
 python scripts/make_reconstruction_videos.py \
-  --checkpoint /app/output/pretraining/tencode-faceptor-20ep/best.pt \
-  --manifest /app/datasets/processed_data/facial-analysis/test/reconstruction_manifest_tencode_rgbcache.csv \
-  --output-dir /app/output/pretraining/tencode-faceptor-20ep/test-videos \
+  --checkpoint /app/output/pretraining/tencode-events-to-rgb-10pct/best.pt \
+  --manifest "$TEST_10" \
+  --output-dir /app/output/pretraining/tencode-events-to-rgb-10pct/test-videos \
   --device cuda:0 \
   --batch-size 1 \
   --num-workers 4
@@ -361,5 +468,5 @@ python scripts/make_reconstruction_videos.py \
 The generated MP4 files and `videos.json` are under:
 
 ```text
-/home/ignacio.bugueno/cachefs/event-facial-analysis/output/pretraining/tencode-faceptor-20ep/test-videos
+/home/ignacio.bugueno/cachefs/event-facial-analysis/output/pretraining/tencode-events-to-rgb-10pct/test-videos
 ```
