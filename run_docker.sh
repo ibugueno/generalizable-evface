@@ -31,7 +31,7 @@ docker run -it \
     -e CUDA_VISIBLE_DEVICES=0 \
     -e PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
     -e FACEPTOR_CONFIG="${FACEPTOR_CONFIG}" \
-    -e PYTHONPATH=/app/facial-analysis:/app/faceptor/faceptor_project \
+    -e PYTHONPATH=/app/facial-analysis:/app/faceptor/faceptor_dir/faceptor_project \
     -e FACIAL_ANALYSIS_RAW_DATA=/app/datasets/raw_data/facial-analysis \
     -e FACIAL_ANALYSIS_PROCESSED_DATA=/app/datasets/processed_data/facial-analysis \
     -e FACIAL_ANALYSIS_OUTPUT=/app/output \

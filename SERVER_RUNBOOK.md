@@ -60,10 +60,12 @@ FACIAL_ANALYSIS_FACEPTOR_DIR="$FACEPTOR_DIR" \
 The command opens a shell inside the container. The Faceptor mount is writable;
 the code and weights will be downloaded there from inside Docker.
 
-## 3. Download Faceptor inside Docker
+## 3. Download Faceptor and FaRL inside Docker
 
 Run these commands inside the container. The official Faceptor source is
-cloned into persistent storage, and `gdown` is already installed in the image.
+cloned into persistent storage, and `gdown` and `curl` are installed in the
+image. Faceptor requires two separate model files: the Faceptor Stage-1
+checkpoint and the FaRL backbone checkpoint.
 
 ```bash
 FACEPTOR_DIR=/app/faceptor
@@ -90,6 +92,33 @@ The expected Base Stage-1 checkpoint is under:
 ```text
 /app/faceptor/faceptor_dir/output/faceptor/stage_1/train_recog_age_biattr_affect_parsing_align/*/checkpoints/checkpoint_rank0_iter_50000.pth.tar
 ```
+
+Download the FaRL backbone and replace the placeholder path in the released
+Faceptor YAML. This file is also stored on the persistent Faceptor mount.
+
+```bash
+FARL_PATH=/app/faceptor/faceptor_dir/pretrain/FaRL-Base-Patch16-LAIONFace20M-ep64.pth
+
+mkdir -p "$(dirname "$FARL_PATH")"
+if [[ ! -s "$FARL_PATH" ]]; then
+  curl -L --fail --retry 5 -C - \
+    'https://github.com/FacePerceiver/FaRL/releases/download/pretrained_weights/FaRL-Base-Patch16-LAIONFace20M-ep64.pth' \
+    -o "$FARL_PATH"
+fi
+
+cp -n "$FACEPTOR_CONFIG" "${FACEPTOR_CONFIG}.backup"
+sed -i \
+  "s#<your_path>/pretrain/FaRL-Base-Patch16-LAIONFace20M-ep64.pth#$FARL_PATH#g" \
+  "$FACEPTOR_CONFIG"
+
+test -s "$FARL_PATH"
+grep -n 'model_path' "$FACEPTOR_CONFIG"
+grep -n '<your_path>' "$FACEPTOR_CONFIG" && exit 1 || true
+```
+
+The current container can be repaired without rebuilding by installing `curl`
+and running the FaRL block above. For a clean future container, rebuild the
+image after pulling the repository changes.
 
 ## 4. Clean generated processed data before a fresh run
 
@@ -208,17 +237,24 @@ decoder are trainable. This is the mono-frame version: one Tencode window is
 paired with one RGB target and no neighboring RGB context is used.
 
 ```bash
+cd /app/facial-analysis
+
+export CUDA_VISIBLE_DEVICES=0
+export PROCESSED_ROOT=/app/datasets/processed_data/facial-analysis
+export PYTHONPATH="/app/facial-analysis:/app/faceptor/faceptor_dir/faceptor_project${PYTHONPATH:+:$PYTHONPATH}"
+
 FACEPTOR_CHECKPOINT="$(find /app/faceptor/faceptor_dir/output \
   -type f \
-  -path '*/faceptor/stage_1/train_recog_age_biattr_affect_parsing_align/*/checkpoints/checkpoint_rank0_iter_50000.pth.tar' \
+  -name 'checkpoint_rank0_iter_50000.pth.tar' \
   -print -quit)"
 
 test -f "$FACEPTOR_CHECKPOINT"
 test -f "$FACEPTOR_CONFIG"
+test -s /app/faceptor/faceptor_dir/pretrain/FaRL-Base-Patch16-LAIONFace20M-ep64.pth
 
 python scripts/train_teacher_student.py \
-  --manifest /app/datasets/processed_data/facial-analysis/train/reconstruction_manifest_tencode.csv \
-  --output-dir /app/output/pretraining/tencode-faceptor \
+  --manifest "$PROCESSED_ROOT/train/reconstruction_manifest_tencode.csv" \
+  --output-dir /app/output/pretraining/tencode-faceptor-20ep \
   --representation tencode \
   --teacher-type faceptor \
   --teacher-checkpoint "$FACEPTOR_CHECKPOINT" \
@@ -230,9 +266,16 @@ python scripts/train_teacher_student.py \
   --timestamp-unit us \
   --batch-size 1 \
   --epochs 20 \
-  --num-workers 4 \
+  --num-workers 8 \
   --learning-rate 1e-4 \
   --weight-decay 0.05 \
+  --reconstruction-weight 1.0 \
+  --kd-weight 1.0 \
+  --ssim-weight 0.5 \
+  --gradient-weight 0.1 \
+  --target-ssim 0.90 \
+  --target-psnr 25 \
+  --target-l1 0.05 \
   --amp \
   --device cuda:0
 ```
@@ -240,10 +283,38 @@ python scripts/train_teacher_student.py \
 Training artifacts are written to:
 
 ```text
-/home/ignacio.bugueno/cachefs/event-facial-analysis/output/pretraining/tencode-faceptor
+/home/ignacio.bugueno/cachefs/event-facial-analysis/output/pretraining/tencode-faceptor-20ep
 ```
 
 The trainer writes `best.pt`, `last.pt`, `best_event_teacher.pt`, and
 `train_metrics.csv`. The reported SSIM/PSNR values are fit diagnostics because
 this proof-of-concept run trains on the selected training subjects; the
 validation and test manifests remain available for later evaluation.
+
+## 8. Check metrics and export test videos
+
+After training finishes, inspect the recorded metrics:
+
+```bash
+tail -n 5 /app/output/pretraining/tencode-faceptor-20ep/train_metrics.csv
+```
+
+The trainer evaluates on the training manifest because this is the
+two-subject overfitting experiment. To generate the final held-out test videos
+with the layout `events | reconstruction | RGB target`:
+
+```bash
+python scripts/make_reconstruction_videos.py \
+  --checkpoint /app/output/pretraining/tencode-faceptor-20ep/best.pt \
+  --manifest /app/datasets/processed_data/facial-analysis/test/reconstruction_manifest_tencode.csv \
+  --output-dir /app/output/pretraining/tencode-faceptor-20ep/test-videos \
+  --device cuda:0 \
+  --batch-size 1 \
+  --num-workers 4
+```
+
+The generated MP4 files and `videos.json` are under:
+
+```text
+/home/ignacio.bugueno/cachefs/event-facial-analysis/output/pretraining/tencode-faceptor-20ep/test-videos
+```
