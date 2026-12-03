@@ -61,6 +61,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--target-psnr", type=float)
     parser.add_argument("--target-l1", type=float)
     parser.add_argument("--early-stop-patience", type=int)
+    parser.add_argument(
+        "--eval-limit", type=int,
+        help="evaluate metrics on at most this many samples per epoch; default evaluates the full training loader",
+    )
     parser.add_argument("--gradient-weight", type=float)
     parser.add_argument("--disable-reconstruction", action="store_true")
     parser.add_argument("--disable-kd", action="store_true")
@@ -183,6 +187,7 @@ def main() -> None:
 
     output_dir = Path(config["output_dir"])
     output_dir.mkdir(parents=True, exist_ok=True)
+    config["eval_limit"] = args.eval_limit
     (output_dir / "config.json").write_text(json.dumps({**config, "device": str(device)}, indent=2) + "\n")
 
     dataset = FacEventReconstructionDataset(
@@ -195,6 +200,23 @@ def main() -> None:
         dataset, batch_size=config["batch_size"], shuffle=True, num_workers=config["num_workers"],
         pin_memory=device.type == "cuda", persistent_workers=config["num_workers"] > 0,
     )
+    evaluation_loader = loader
+    if args.eval_limit is not None:
+        if args.eval_limit <= 0:
+            raise SystemExit("--eval-limit must be positive when provided")
+        evaluation_dataset = FacEventReconstructionDataset(
+            config["manifest"], image_size=config["image_size"], sequence_length=config["sequence_length"],
+            representation=config["representation"], event_height=config["event_height"],
+            event_width=config["event_width"], timestamp_unit=config["timestamp_unit"],
+            event_layout=config["event_layout"], tbr_bins=config["tbr_bins"],
+            lads_tau=config["lads_tau"], lads_rate_alpha=config["lads_rate_alpha"],
+            limit=args.eval_limit,
+        )
+        evaluation_loader = DataLoader(
+            evaluation_dataset, batch_size=config["batch_size"], shuffle=False,
+            num_workers=min(config["num_workers"], 4), pin_memory=device.type == "cuda",
+            persistent_workers=config["num_workers"] > 0,
+        )
 
     teacher = build_rgb_teacher(
         config["teacher_type"],
@@ -281,7 +303,7 @@ def main() -> None:
             if samples == 0:
                 raise RuntimeError("no training batches were processed")
             averages = {name: value / samples for name, value in totals.items()}
-            evaluation = _evaluate_reconstruction(model, loader, device)
+            evaluation = _evaluate_reconstruction(model, evaluation_loader, device)
             writer.writerow({
                 "epoch": epoch,
                 "train_loss": averages["total"],

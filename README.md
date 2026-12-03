@@ -99,6 +99,10 @@ Losses are controlled independently with `--reconstruction-weight`,
 `--disable-kd`. The optional perceptual term uses frozen Faceptor features;
 there is no PatchGAN or adversarial objective.
 
+For large manifests, use `--eval-limit` to compute the per-epoch fit
+diagnostics on a bounded subset instead of making a second full pass over the
+training data.
+
 Each run writes `last.pt`, `best.pt`, `event_teacher.pt`, and
 `best_event_teacher.pt`. The event-teacher files contain only the ViT-Small
 encoder and can be loaded without RGB or Faceptor:

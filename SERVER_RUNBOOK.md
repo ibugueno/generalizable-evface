@@ -268,8 +268,10 @@ python scripts/cache_rgb_frames.py \
   --num-workers 16
 ```
 
-The training command below starts with batch size 8 for a 32 GB GPU. If CUDA
-reports out-of-memory, keep the RGB cache and rerun with `--batch-size 4`.
+The training command below starts with batch size 32 for a 32 GB GPU and
+evaluates 10,000 samples per epoch. This avoids a second full pass over all
+1.78 million training rows. If CUDA reports out-of-memory, keep the RGB cache
+and rerun with `--batch-size 16`.
 
 ## 8. Train the Tencode-to-RGB event student
 
@@ -305,7 +307,7 @@ python scripts/train_teacher_student.py \
   --event-height 640 \
   --event-width 640 \
   --timestamp-unit us \
-  --batch-size 8 \
+  --batch-size 32 \
   --epochs 20 \
   --num-workers 16 \
   --learning-rate 1e-4 \
@@ -317,6 +319,7 @@ python scripts/train_teacher_student.py \
   --target-ssim 0.90 \
   --target-psnr 25 \
   --target-l1 0.05 \
+  --eval-limit 10000 \
   --amp \
   --device cuda:0
 
