@@ -469,7 +469,7 @@ python scripts/teacher_student/enhanced/train_grayscale_residual_teacher_student
   --faceptor-factory facial_analysis.faceptor_factory:make_faceptor_backbone \
   --image-size 224 --sequence-length 1 \
   --event-height 640 --event-width 640 --timestamp-unit us \
-  --batch-size 160 --epochs 5 --num-workers 16 \
+  --batch-size 64 --epochs 5 --num-workers 16 \
   --learning-rate 1e-4 --weight-decay 0.05 \
   --reconstruction-weight 1.0 --kd-weight 1.0 \
   --ssim-weight 0.5 --gradient-weight 0.1 \

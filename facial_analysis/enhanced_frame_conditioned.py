@@ -145,14 +145,24 @@ class ResidualUpdateDecoder(nn.Module):
         self.refinement = nn.ModuleList([
             _ResidualRefinementBlock(decoder_channels) for _ in range(4)
         ])
-        direct_channels = max(16, decoder_channels // 4)
+        # Keep the prediction head at the 1/2-resolution skip. Expanding the
+        # full decoder tensor to 224x224 before the head is unnecessarily
+        # expensive for large batches; only the one-channel update maps need
+        # to reach the final image resolution.
+        high_resolution_channels = max(32, decoder_channels // 4)
+        direct_channels = max(8, decoder_channels // 8)
+        self.high_resolution_projection = nn.Sequential(
+            nn.Conv2d(decoder_channels, high_resolution_channels, 3, padding=1),
+            nn.GroupNorm(_groups(high_resolution_channels), high_resolution_channels),
+            nn.GELU(),
+        )
         self.direct_initial_projection = nn.Sequential(
             nn.Conv2d(1, direct_channels, 3, padding=1),
             nn.GroupNorm(_groups(direct_channels), direct_channels),
             nn.GELU(),
         )
-        head_channels = decoder_channels + direct_channels
-        hidden = max(32, decoder_channels // 2)
+        head_channels = high_resolution_channels + direct_channels
+        hidden = max(32, head_channels // 2)
         self.head_body = nn.Sequential(
             nn.Conv2d(head_channels, hidden, 3, padding=1),
             nn.GroupNorm(_groups(hidden), hidden),
@@ -190,11 +200,14 @@ class ResidualUpdateDecoder(nn.Module):
             value = F.interpolate(value, size=skip.shape[-2:], mode="bilinear", align_corners=False)
             value = self.refinement[block_index](value + self.initial_projections[feature_index](skip))
 
-        value = F.interpolate(value, size=(self.image_size, self.image_size), mode="bilinear", align_corners=False)
-        direct_initial = self.direct_initial_projection(initial_frame)
+        value = self.high_resolution_projection(value)
+        initial_half = F.interpolate(initial_frame, size=value.shape[-2:], mode="bilinear", align_corners=False)
+        direct_initial = self.direct_initial_projection(initial_half)
         value = self.head_body(torch.cat((value, direct_initial), dim=1))
         residual = self.residual_scale * torch.tanh(self.residual_head(value))
         update_gate = torch.sigmoid(self.gate_head(value))
+        residual = F.interpolate(residual, size=(self.image_size, self.image_size), mode="bilinear", align_corners=False)
+        update_gate = F.interpolate(update_gate, size=(self.image_size, self.image_size), mode="bilinear", align_corners=False)
         reconstruction = (initial_frame + update_gate * residual).clamp(0.0, 1.0)
         return reconstruction, residual, update_gate
 
