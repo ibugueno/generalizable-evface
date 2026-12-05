@@ -2,6 +2,9 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 data/
+!/scripts/data/
+!/scripts/data/**
+scripts/data/__pycache__/
 faceptor/
 persistent/
 persistent-local/

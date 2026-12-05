@@ -55,7 +55,14 @@ available through `scripts/reconstruction/train_reconstruction.py`.
 - `scripts/data/cache_rgb_frames.py`: sequentially caches resized RGB clips as
   memory-mapped NPY arrays so training does not seek the source MP4 per row.
 - `scripts/data/sample_manifest.py`: creates fixed, seeded per-clip train and
-  evaluation subsets without changing the cached representations.
+  evaluation subsets without changing the cached representations. Use
+  `--strategy prefix` for a contiguous first fraction of every clip.
+- `scripts/data/build_temporal_tencode_manifest.py`: adds causal stacks of
+  already-generated Tencode NPY paths without rereading the raw HDF5 files.
+- `facial_analysis.temporal_dataset` and
+  `facial_analysis.temporal_frame_conditioned`: temporal Tencode plus one
+  initial grayscale-frame reconstructor. The initial frame is the only RGB
+  input; later context comes exclusively from events.
 - `scripts/teacher_student/export_event_teacher.py`: exports the event encoder without RGB
   teacher or reconstruction decoder.
 - `facial_analysis.downstream`: task-head boundaries for future FLL and FER

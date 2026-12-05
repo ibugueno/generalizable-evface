@@ -284,11 +284,13 @@ The four training commands below use batch size 160 for a 32 GB GPU and the
 same fixed 10% validation manifest for every epoch. If CUDA reports
 out-of-memory, reduce the batch size to 128.
 
-## 8. Create fixed 10% train/evaluation manifests
+## 8. Create fixed contiguous-prefix 10% manifests
 
-The sampler selects 10% of each clip with a fixed seed. The resulting rows are
-fixed across all epochs and all four methods, so their metrics are directly
-comparable. The validation subjects remain separate from training subjects.
+The sampler keeps the first 10% of each clip, not every tenth frame and not a
+single global prefix. This keeps the temporal samples contiguous and retains
+every clip in each subject-exclusive partition. The output is deterministic;
+`--seed` is retained for compatibility and is relevant to the optional random
+strategy.
 
 ```bash
 export TRAIN_FULL=/app/datasets/processed_data/facial-analysis/train/reconstruction_manifest_tencode_rgbcache.csv
@@ -302,19 +304,63 @@ python scripts/data/sample_manifest.py \
   --input-manifest "$TRAIN_FULL" \
   --output-manifest "$TRAIN_10" \
   --fraction 0.1 \
+  --strategy prefix \
   --seed 44
 
 python scripts/data/sample_manifest.py \
   --input-manifest "$VAL_FULL" \
   --output-manifest "$VAL_10" \
   --fraction 0.1 \
+  --strategy prefix \
   --seed 44
 
 python scripts/data/sample_manifest.py \
   --input-manifest "$TEST_FULL" \
   --output-manifest "$TEST_10" \
   --fraction 0.1 \
+  --strategy prefix \
   --seed 44
+```
+
+For the temporal mono reconstructor, build causal event stacks from the full
+RGB-cached manifests first, then apply the same per-clip prefix. The temporal
+manifest references existing NPY files, so this step is fast and does not
+reprocess the raw event HDF5 files:
+
+```bash
+export TEMPORAL_SLICES=4
+export TRAIN_TEMPORAL_FULL="$PROCESSED_ROOT/train/reconstruction_manifest_tencode_rgbcache_temporal${TEMPORAL_SLICES}.csv"
+export VAL_TEMPORAL_FULL="$PROCESSED_ROOT/val/reconstruction_manifest_tencode_rgbcache_temporal${TEMPORAL_SLICES}.csv"
+export TEST_TEMPORAL_FULL="$PROCESSED_ROOT/test/reconstruction_manifest_tencode_rgbcache_temporal${TEMPORAL_SLICES}.csv"
+export TRAIN_TEMPORAL_10="$PROCESSED_ROOT/train/reconstruction_manifest_tencode_rgbcache_temporal${TEMPORAL_SLICES}_prefix10pct.csv"
+export VAL_TEMPORAL_10="$PROCESSED_ROOT/val/reconstruction_manifest_tencode_rgbcache_temporal${TEMPORAL_SLICES}_prefix10pct.csv"
+export TEST_TEMPORAL_10="$PROCESSED_ROOT/test/reconstruction_manifest_tencode_rgbcache_temporal${TEMPORAL_SLICES}_prefix10pct.csv"
+
+python scripts/data/build_temporal_tencode_manifest.py \
+  --input-manifest "$TRAIN_FULL" \
+  --output-manifest "$TRAIN_TEMPORAL_FULL" \
+  --temporal-slices "$TEMPORAL_SLICES"
+python scripts/data/build_temporal_tencode_manifest.py \
+  --input-manifest "$VAL_FULL" \
+  --output-manifest "$VAL_TEMPORAL_FULL" \
+  --temporal-slices "$TEMPORAL_SLICES"
+python scripts/data/build_temporal_tencode_manifest.py \
+  --input-manifest "$TEST_FULL" \
+  --output-manifest "$TEST_TEMPORAL_FULL" \
+  --temporal-slices "$TEMPORAL_SLICES"
+
+python scripts/data/sample_manifest.py \
+  --input-manifest "$TRAIN_TEMPORAL_FULL" \
+  --output-manifest "$TRAIN_TEMPORAL_10" \
+  --fraction 0.1 --strategy prefix --seed 44
+python scripts/data/sample_manifest.py \
+  --input-manifest "$VAL_TEMPORAL_FULL" \
+  --output-manifest "$VAL_TEMPORAL_10" \
+  --fraction 0.1 --strategy prefix --seed 44
+python scripts/data/sample_manifest.py \
+  --input-manifest "$TEST_TEMPORAL_FULL" \
+  --output-manifest "$TEST_TEMPORAL_10" \
+  --fraction 0.1 --strategy prefix --seed 44
 ```
 
 ## 9. Train the four reconstruction methods
@@ -468,6 +514,44 @@ python scripts/teacher_student/enhanced/make_grayscale_residual_reconstruction_v
   --manifest /app/datasets/processed_data/facial-analysis/test/reconstruction_manifest_tencode_rgbcache.csv \
   --output-dir /app/output/pretraining/tencode-events-initial-gray-to-gray-enhanced-10pct/test-videos \
   --device cuda:0 --batch-size 32 --num-workers 8
+```
+
+### Temporal enhanced events + initial grayscale frame → grayscale
+
+This is the next mono experiment. It uses four causal Tencode slices ending at
+the target frame, one fixed grayscale frame from clip frame zero, a causal
+temporal feature aggregator, and the residual/confidence decoder. It still
+does not receive neighboring RGB frames; the RGB target is supervision only.
+
+```bash
+python scripts/teacher_student/enhanced/train_temporal_grayscale_residual_teacher_student.py \
+  --manifest "$TRAIN_TEMPORAL_10" \
+  --eval-manifest "$VAL_TEMPORAL_10" \
+  --output-dir /app/output/pretraining/tencode-events-initial-gray-to-gray-temporal4-10pct \
+  --representation tencode \
+  --teacher-type faceptor \
+  --teacher-checkpoint "$FACEPTOR_CHECKPOINT" \
+  --faceptor-factory facial_analysis.faceptor_factory:make_faceptor_backbone \
+  --temporal-slices 4 --temporal-kernel-size 3 \
+  --image-size 224 --sequence-length 1 \
+  --event-height 640 --event-width 640 --timestamp-unit us \
+  --batch-size 32 --epochs 5 --num-workers 16 \
+  --learning-rate 1e-4 --weight-decay 0.05 \
+  --reconstruction-weight 1.0 --kd-weight 1.0 \
+  --ssim-weight 0.5 --gradient-weight 0.1 --residual-scale 0.5 \
+  --target-ssim 0.90 --target-psnr 25 --target-l1 0.05 \
+  --amp --device cuda:0
+```
+
+Export full validation or test sequences from the corresponding full temporal
+manifest (not the 10% prefix) with:
+
+```bash
+python scripts/teacher_student/enhanced/make_temporal_grayscale_residual_reconstruction_videos.py \
+  --checkpoint /app/output/pretraining/tencode-events-initial-gray-to-gray-temporal4-10pct/best.pt \
+  --manifest "$TEST_TEMPORAL_FULL" \
+  --output-dir /app/output/pretraining/tencode-events-initial-gray-to-gray-temporal4-10pct/test-videos \
+  --device cuda:0 --batch-size 8 --num-workers 8
 ```
 
 Training artifacts are written to separate directories under:

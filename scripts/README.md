@@ -10,6 +10,8 @@ scripts/
 │   ├── preprocess_facevent.py
 │   ├── cache_rgb_frames.py
 │   ├── generate_representations.py
+│   ├── build_temporal_tencode_manifest.py
+│   ├── sample_manifest.py
 │   └── manifest utilities
 ├── reconstruction/
 │   ├── train_reconstruction.py
@@ -23,7 +25,9 @@ scripts/
     ├── make_*reconstruction_videos.py
     └── enhanced/
         ├── train_grayscale_residual_teacher_student.py
-        └── make_grayscale_residual_reconstruction_videos.py
+        ├── make_grayscale_residual_reconstruction_videos.py
+        ├── train_temporal_grayscale_residual_teacher_student.py
+        └── make_temporal_grayscale_residual_reconstruction_videos.py
 ```
 
 Use paths relative to the repository root, for example:
