@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 
 class SplitManifestTests(unittest.TestCase):
     def test_parallel_worker_manifests_merge_without_moving_targets(self):
-        from scripts import merge_facevent_manifests
+        from scripts.data import merge_facevent_manifests
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -51,7 +51,7 @@ class SplitManifestTests(unittest.TestCase):
             self.assertEqual({row["subject_id"] for row in merged}, {"S0001", "S0002"})
 
     def test_create_clip_split_before_representation_generation(self):
-        from scripts import create_facevent_splits
+        from scripts.data import create_facevent_splits
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -81,7 +81,7 @@ class SplitManifestTests(unittest.TestCase):
             self.assertEqual({row["split"] for row in clips}, {"train", "val", "test"})
 
     def test_subjects_are_exclusive_and_small_tencode_rows_are_removed(self):
-        from scripts import split_facevent_manifests
+        from scripts.data import split_facevent_manifests
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

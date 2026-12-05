@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Train a Faceptor-supervised event reconstructor conditioned on clip start."""
+"""Train the enhanced Tencode + initial-gray residual reconstructor.
+
+The model uses a fixed grayscale frame from clip frame zero as an image-space
+anchor. A multiscale frame encoder and gated fusion combine that anchor with
+the Tencode event features, while the decoder predicts a residual update.
+"""
 
 from __future__ import annotations
 
@@ -8,48 +13,41 @@ import json
 from pathlib import Path
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[3]))
+
 import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-SCRIPTS_DIR = Path(__file__).resolve().parent
-sys.path.insert(0, str(PROJECT_ROOT))
-sys.path.insert(0, str(SCRIPTS_DIR))
-
-from train_teacher_student import (  # noqa: E402
+from facial_analysis.dataset import FacEventReconstructionDataset
+from facial_analysis.enhanced_frame_conditioned import EnhancedResidualGrayscaleTeacherEventStudent
+from facial_analysis.event_encoder import ViTSmallEventEncoder, save_event_teacher
+from facial_analysis.image_metrics import psnr, ssim
+from facial_analysis.model import build_rgb_teacher
+from scripts.teacher_student.train_teacher_student import (
     _load_config,
     _parser,
     _save_checkpoint,
     _seed_everything,
 )
-from facial_analysis.dataset import FacEventReconstructionDataset  # noqa: E402
-from facial_analysis.event_encoder import ViTSmallEventEncoder, save_event_teacher  # noqa: E402
-from facial_analysis.frame_conditioned import FrameConditionedTeacherEventStudent  # noqa: E402
-from facial_analysis.image_metrics import psnr, ssim  # noqa: E402
-from facial_analysis.model import build_rgb_teacher  # noqa: E402
 
 
-def _grayscale(rgb: torch.Tensor) -> torch.Tensor:
+def _to_grayscale(rgb: torch.Tensor) -> torch.Tensor:
     if rgb.ndim != 4 or rgb.shape[1] != 3:
         raise ValueError(f"expected RGB images [B,3,H,W], got {tuple(rgb.shape)}")
     weights = rgb.new_tensor((0.299, 0.587, 0.114)).view(1, 3, 1, 1)
     return (rgb * weights).sum(dim=1, keepdim=True)
 
 
-def _convert(value: torch.Tensor, mode: str) -> torch.Tensor:
-    return _grayscale(value) if mode == "grayscale" else value
-
-
-def _evaluate(model, loader, device: torch.device, frame_mode: str, target_mode: str) -> dict[str, float]:
+def _evaluate(model, loader, device: torch.device) -> dict[str, float]:
     model.eval()
-    totals = {"l1": 0.0, "ssim": 0.0, "psnr": 0.0}
+    totals = {name: 0.0 for name in ("l1", "ssim", "psnr")}
     samples = 0
     with torch.no_grad():
         for batch in loader:
             events = batch["event"].to(device, non_blocking=True)
-            initial = _convert(batch["initial_rgb"].to(device, non_blocking=True).float(), frame_mode)
-            target = _convert(batch["rgb_target"].to(device, non_blocking=True).float(), target_mode)
+            initial = _to_grayscale(batch["initial_rgb"].to(device, non_blocking=True).float())
+            target = _to_grayscale(batch["rgb_target"].to(device, non_blocking=True).float())
             prediction = model(events, initial)["rgb_reconstruction"].float()
             batch_size = events.shape[0]
             totals["l1"] += float(torch.nn.functional.l1_loss(prediction, target).item()) * batch_size
@@ -57,23 +55,30 @@ def _evaluate(model, loader, device: torch.device, frame_mode: str, target_mode:
             totals["psnr"] += float(psnr(prediction, target).item()) * batch_size
             samples += batch_size
     if not samples:
-        raise RuntimeError("no samples were available for conditioned evaluation")
+        raise RuntimeError("no samples were available for enhanced evaluation")
     return {name: value / samples for name, value in totals.items()}
 
 
-def main(default_frame_mode: str | None = None, default_target_mode: str | None = None) -> None:
+def main() -> None:
     parser = _parser()
     parser.description = __doc__
-    parser.add_argument("--frame-mode", choices=("grayscale", "rgb"), default=default_frame_mode)
-    parser.add_argument("--target-mode", choices=("grayscale", "rgb"), default=default_target_mode)
+    parser.add_argument(
+        "--residual-scale",
+        type=float,
+        default=None,
+        help="maximum absolute residual added to the initial grayscale frame; default: 0.5",
+    )
     args = parser.parse_args()
     config = _load_config(args)
-    frame_mode = args.frame_mode or "rgb"
-    target_mode = args.target_mode or "rgb"
-    config["frame_mode"] = frame_mode
-    config["target_mode"] = target_mode
-    config["initial_frame_channels"] = 1 if frame_mode == "grayscale" else 3
-    config["output_channels"] = 1 if target_mode == "grayscale" else 3
+    residual_scale = args.residual_scale if args.residual_scale is not None else 0.5
+    if residual_scale <= 0:
+        raise SystemExit("--residual-scale must be positive")
+    config["model_type"] = "enhanced_residual_grayscale"
+    config["frame_mode"] = "grayscale"
+    config["target_mode"] = "grayscale"
+    config["initial_frame_channels"] = 1
+    config["output_channels"] = 1
+    config["residual_scale"] = residual_scale
     _seed_everything(config["seed"])
 
     device = torch.device(args.device)
@@ -88,30 +93,43 @@ def main(default_frame_mode: str | None = None, default_target_mode: str | None 
     config["eval_manifest"] = config.get("eval_manifest") or config["manifest"]
     (output_dir / "config.json").write_text(json.dumps({**config, "device": str(device)}, indent=2) + "\n")
 
-    dataset = FacEventReconstructionDataset(
-        config["manifest"], image_size=config["image_size"], sequence_length=config["sequence_length"],
-        representation=config["representation"], event_height=config["event_height"], event_width=config["event_width"],
-        timestamp_unit=config["timestamp_unit"], event_layout=config["event_layout"], tbr_bins=config["tbr_bins"],
-        lads_tau=config["lads_tau"], lads_rate_alpha=config["lads_rate_alpha"], limit=config["limit"],
+    dataset_kwargs = dict(
+        image_size=config["image_size"],
+        sequence_length=config["sequence_length"],
+        representation=config["representation"],
+        event_height=config["event_height"],
+        event_width=config["event_width"],
+        timestamp_unit=config["timestamp_unit"],
+        event_layout=config["event_layout"],
+        tbr_bins=config["tbr_bins"],
+        lads_tau=config["lads_tau"],
+        lads_rate_alpha=config["lads_rate_alpha"],
         include_initial_frame=True,
     )
+    dataset = FacEventReconstructionDataset(config["manifest"], limit=config["limit"], **dataset_kwargs)
     loader = DataLoader(
-        dataset, batch_size=config["batch_size"], shuffle=True, num_workers=config["num_workers"],
-        pin_memory=device.type == "cuda", persistent_workers=config["num_workers"] > 0,
+        dataset,
+        batch_size=config["batch_size"],
+        shuffle=True,
+        num_workers=config["num_workers"],
+        pin_memory=device.type == "cuda",
+        persistent_workers=config["num_workers"] > 0,
     )
     evaluation_loader = loader
     if config["eval_manifest"] != config["manifest"] or args.eval_limit is not None:
+        if args.eval_limit is not None and args.eval_limit <= 0:
+            raise SystemExit("--eval-limit must be positive when provided")
         evaluation_dataset = FacEventReconstructionDataset(
-            config["eval_manifest"], image_size=config["image_size"], sequence_length=config["sequence_length"],
-            representation=config["representation"], event_height=config["event_height"],
-            event_width=config["event_width"], timestamp_unit=config["timestamp_unit"],
-            event_layout=config["event_layout"], tbr_bins=config["tbr_bins"],
-            lads_tau=config["lads_tau"], lads_rate_alpha=config["lads_rate_alpha"],
-            limit=args.eval_limit, include_initial_frame=True,
+            config["eval_manifest"],
+            limit=args.eval_limit,
+            **dataset_kwargs,
         )
         evaluation_loader = DataLoader(
-            evaluation_dataset, batch_size=config["batch_size"], shuffle=False,
-            num_workers=min(config["num_workers"], 4), pin_memory=device.type == "cuda",
+            evaluation_dataset,
+            batch_size=config["batch_size"],
+            shuffle=False,
+            num_workers=min(config["num_workers"], 4),
+            pin_memory=device.type == "cuda",
             persistent_workers=config["num_workers"] > 0,
         )
 
@@ -129,14 +147,13 @@ def main(default_frame_mode: str | None = None, default_target_mode: str | None 
         timm_pretrained=config["event_timm_pretrained"],
         checkpoint=config["event_checkpoint"],
     )
-    model = FrameConditionedTeacherEventStudent(
+    model = EnhancedResidualGrayscaleTeacherEventStudent(
         teacher,
         event_encoder,
         image_size=config["image_size"],
         decoder_channels=config["decoder_channels"],
         perceptual_loss=config["perceptual_weight"] > 0,
-        output_channels=config["output_channels"],
-        initial_frame_channels=config["initial_frame_channels"],
+        residual_scale=residual_scale,
     ).to(device)
     trainable = [parameter for parameter in model.parameters() if parameter.requires_grad]
     optimizer = torch.optim.AdamW(trainable, lr=config["learning_rate"], weight_decay=config["weight_decay"])
@@ -164,17 +181,18 @@ def main(default_frame_mode: str | None = None, default_target_mode: str | None 
         writer = csv.DictWriter(metrics_handle, fieldnames=fields)
         if write_header:
             writer.writeheader()
+
         for epoch in range(start_epoch, config["epochs"]):
             model.train()
             totals = {name: 0.0 for name in ("total", "reconstruction", "ssim_loss", "gradient_loss", "kd", "perceptual")}
             samples = 0
-            progress = tqdm(loader, desc=f"{frame_mode}->{target_mode} epoch {epoch + 1}/{config['epochs']}")
+            progress = tqdm(loader, desc=f"enhanced grayscale epoch {epoch + 1}/{config['epochs']}")
             for step, batch in enumerate(progress):
                 if config["max_steps_per_epoch"] >= 0 and step >= config["max_steps_per_epoch"]:
                     break
                 events = batch["event"].to(device, non_blocking=True)
-                initial = _convert(batch["initial_rgb"].to(device, non_blocking=True).float(), frame_mode)
-                target = _convert(batch["rgb_target"].to(device, non_blocking=True).float(), target_mode)
+                initial = _to_grayscale(batch["initial_rgb"].to(device, non_blocking=True).float())
+                target = _to_grayscale(batch["rgb_target"].to(device, non_blocking=True).float())
                 optimizer.zero_grad(set_to_none=True)
                 with torch.cuda.amp.autocast(enabled=scaler.is_enabled()):
                     output = model(
@@ -201,10 +219,11 @@ def main(default_frame_mode: str | None = None, default_target_mode: str | None 
                 for name in totals:
                     totals[name] += float(losses[name].detach()) * batch_size
                 progress.set_postfix(loss=f"{float(losses['total'].detach()):.5f}")
+
             if samples == 0:
                 raise RuntimeError("no training batches were processed")
             averages = {name: value / samples for name, value in totals.items()}
-            evaluation = _evaluate(model, evaluation_loader, device, frame_mode, target_mode)
+            evaluation = _evaluate(model, evaluation_loader, device)
             writer.writerow({
                 "epoch": epoch,
                 "train_loss": averages["total"],
@@ -227,19 +246,19 @@ def main(default_frame_mode: str | None = None, default_target_mode: str | None 
                 checkpoint_config = {**config, "device": str(device), "best_ssim": best_ssim}
                 _save_checkpoint(output_dir / "best.pt", epoch, model, optimizer, scaler, averages["total"], checkpoint_config)
                 save_event_teacher(output_dir / "best_event_teacher.pt", model.event_encoder, representation=config["representation"])
+
             print(
                 f"epoch={epoch} loss={averages['total']:.6f} "
-                f"{target_mode}={averages['reconstruction']:.6f} ssim={evaluation['ssim']:.4f} "
+                f"gray={averages['reconstruction']:.6f} ssim={evaluation['ssim']:.4f} "
                 f"psnr={evaluation['psnr']:.2f}dB kd={averages['kd']:.6f} samples={samples}"
             )
-            target_reached = (
+            if (
                 evaluation["ssim"] >= config["target_ssim"]
                 and evaluation["psnr"] >= config["target_psnr"]
                 and evaluation["l1"] <= config["target_l1"]
-            )
-            if target_reached:
+            ):
                 print(
-                    "early stop: conditioned reconstruction targets reached "
+                    "early stop: enhanced reconstruction targets reached "
                     f"(SSIM>={config['target_ssim']}, PSNR>={config['target_psnr']}, "
                     f"L1<={config['target_l1']})"
                 )

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Create event | grayscale reconstruction | grayscale target videos."""
+"""Create per-clip event | reconstruction | RGB-target comparison videos."""
 
 from __future__ import annotations
 
@@ -8,30 +8,22 @@ import json
 from pathlib import Path
 import sys
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+
 import cv2
 import numpy as np
 import torch
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-PROJECT_ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(PROJECT_ROOT))
-
-from facial_analysis.dataset import FacEventReconstructionDataset  # noqa: E402
-from facial_analysis.event_encoder import ViTSmallEventEncoder  # noqa: E402
-from facial_analysis.model import build_rgb_teacher  # noqa: E402
-from facial_analysis.teacher_student import RGBTeacherEventStudent  # noqa: E402
-
-
-def _to_grayscale(rgb: torch.Tensor) -> torch.Tensor:
-    weights = rgb.new_tensor((0.299, 0.587, 0.114)).view(1, 3, 1, 1)
-    return (rgb * weights).sum(dim=1, keepdim=True)
+from facial_analysis.dataset import FacEventReconstructionDataset
+from facial_analysis.event_encoder import ViTSmallEventEncoder
+from facial_analysis.model import build_rgb_teacher
+from facial_analysis.teacher_student import RGBTeacherEventStudent
 
 
 def _as_image(value: torch.Tensor) -> np.ndarray:
     value = value.detach().float().clamp(0.0, 1.0)
-    if value.shape[0] == 1:
-        value = value.repeat(3, 1, 1)
     return (value.permute(1, 2, 0).cpu().numpy() * 255.0).round().astype(np.uint8)
 
 
@@ -81,12 +73,12 @@ def main() -> None:
         event_encoder,
         image_size=config["image_size"],
         decoder_channels=config.get("decoder_channels", 128),
-        output_channels=1,
     ).to(device)
     model.load_state_dict(checkpoint["model"])
     model.eval()
-    # The video prediction path is event-only; Faceptor is not needed after
-    # the checkpoint has been loaded, so keep it off the GPU during export.
+    # Video export only uses the event encoder and RGB decoder. Keeping the
+    # frozen Faceptor teacher on GPU would waste memory and does not affect the
+    # predictions because no RGB input is passed to model.forward below.
     model.rgb_teacher.cpu()
     if device.type == "cuda":
         torch.cuda.empty_cache()
@@ -112,10 +104,9 @@ def main() -> None:
 
     try:
         with torch.no_grad():
-            for batch in tqdm(loader, desc="export grayscale comparison videos"):
+            for batch in tqdm(loader, desc="export comparison videos"):
                 events = batch["event"].to(device, non_blocking=True)
                 prediction = model(events)["rgb_reconstruction"].cpu()
-                target = _to_grayscale(batch["rgb_target"].float())
                 for index in range(events.shape[0]):
                     clip_key = str(batch["clip_key"][index])
                     if not clip_key:
@@ -137,30 +128,29 @@ def main() -> None:
                         fps_by_clip[clip_key] = 30.0
                     event_image = _as_image(batch["event"][index])
                     reconstruction = _as_image(prediction[index])
-                    target_image = _as_image(target[index])
-                    frame = np.concatenate([
-                        _label(event_image, "events / Tencode"),
-                        _label(reconstruction, "grayscale reconstruction"),
-                        _label(target_image, "grayscale target"),
+                    target = _as_image(batch["rgb_target"][index])
+                    comparison = np.concatenate([
+                        _label(cv2.cvtColor(event_image, cv2.COLOR_RGB2BGR), "events / Tencode"),
+                        _label(cv2.cvtColor(reconstruction, cv2.COLOR_RGB2BGR), "reconstruction"),
+                        _label(cv2.cvtColor(target, cv2.COLOR_RGB2BGR), "RGB target"),
                     ], axis=1)
-                    writers[clip_key].write(cv2.cvtColor(frame, cv2.COLOR_RGB2BGR))
+                    writers[clip_key].write(comparison)
                     counts[clip_key] += 1
     finally:
         for writer in writers.values():
             writer.release()
 
-    metadata = [
-        {
+    records = []
+    for clip_key, count in counts.items():
+        records.append({
             "clip_key": clip_key,
-            "frames": counts[clip_key],
+            "frames": count,
             "fps": fps_by_clip[clip_key],
             "video": str(args.output_dir / f"{_safe_name(clip_key)}.mp4"),
-            "layout": "events_tencode | grayscale_reconstruction | grayscale_target",
-        }
-        for clip_key in sorted(writers)
-    ]
-    (args.output_dir / "videos.json").write_text(json.dumps(metadata, indent=2) + "\n")
-    print(json.dumps(metadata, indent=2))
+            "layout": "events_tencode | reconstruction | rgb_target",
+        })
+    (args.output_dir / "videos.json").write_text(json.dumps(records, indent=2) + "\n")
+    print(json.dumps(records, indent=2))
 
 
 if __name__ == "__main__":

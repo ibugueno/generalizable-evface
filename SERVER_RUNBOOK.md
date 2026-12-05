@@ -144,7 +144,7 @@ cd /app/facial-analysis
 DATASET_ROOT=/app/datasets/raw_data/facial-analysis/datasets/FacEvent/naturalistic/train
 PROCESSED_ROOT=/app/datasets/processed_data/facial-analysis
 
-python scripts/create_facevent_splits.py \
+python scripts/data/create_facevent_splits.py \
   --dataset-root "$DATASET_ROOT" \
   --output-root "$PROCESSED_ROOT" \
   --seed 44 \
@@ -179,7 +179,7 @@ for split in train val test; do
   pids=()
   for worker in $(seq 0 $((PREPROCESS_WORKERS - 1))); do
     (
-      python scripts/preprocess_facevent.py \
+      python scripts/data/preprocess_facevent.py \
         --dataset-root "$DATASET_ROOT" \
         --output-root "$PROCESSED_ROOT/$split" \
         --split-manifest "$PROCESSED_ROOT/splits/clip_split.csv" \
@@ -206,7 +206,7 @@ for split in train val test; do
     exit "$status"
   fi
 
-  python scripts/merge_facevent_manifests.py \
+  python scripts/data/merge_facevent_manifests.py \
     --input-root "$PROCESSED_ROOT/$split" \
     --representation tencode
 done
@@ -241,7 +241,7 @@ rewrite the Tencode files.
 Run this inside Docker for the training split:
 
 ```bash
-python scripts/cache_rgb_frames.py \
+python scripts/data/cache_rgb_frames.py \
   --manifest /app/datasets/processed_data/facial-analysis/train/reconstruction_manifest_tencode.csv \
   --cache-root /app/datasets/processed_data/facial-analysis/train/rgb_cache_224 \
   --output-manifest /app/datasets/processed_data/facial-analysis/train/reconstruction_manifest_tencode_rgbcache.csv \
@@ -260,7 +260,7 @@ wc -l /app/datasets/processed_data/facial-analysis/train/reconstruction_manifest
 The cache can also be generated for `test` before exporting videos:
 
 ```bash
-python scripts/cache_rgb_frames.py \
+python scripts/data/cache_rgb_frames.py \
   --manifest /app/datasets/processed_data/facial-analysis/test/reconstruction_manifest_tencode.csv \
   --cache-root /app/datasets/processed_data/facial-analysis/test/rgb_cache_224 \
   --output-manifest /app/datasets/processed_data/facial-analysis/test/reconstruction_manifest_tencode_rgbcache.csv \
@@ -272,7 +272,7 @@ Generate the validation RGB cache before creating the fixed evaluation
 manifest:
 
 ```bash
-python scripts/cache_rgb_frames.py \
+python scripts/data/cache_rgb_frames.py \
   --manifest /app/datasets/processed_data/facial-analysis/val/reconstruction_manifest_tencode.csv \
   --cache-root /app/datasets/processed_data/facial-analysis/val/rgb_cache_224 \
   --output-manifest /app/datasets/processed_data/facial-analysis/val/reconstruction_manifest_tencode_rgbcache.csv \
@@ -280,9 +280,9 @@ python scripts/cache_rgb_frames.py \
   --num-workers 16
 ```
 
-The four training commands below use batch size 128 for a 32 GB GPU and the
+The four training commands below use batch size 160 for a 32 GB GPU and the
 same fixed 10% validation manifest for every epoch. If CUDA reports
-out-of-memory, reduce the batch size to 64.
+out-of-memory, reduce the batch size to 128.
 
 ## 8. Create fixed 10% train/evaluation manifests
 
@@ -291,26 +291,26 @@ fixed across all epochs and all four methods, so their metrics are directly
 comparable. The validation subjects remain separate from training subjects.
 
 ```bash
-TRAIN_FULL=/app/datasets/processed_data/facial-analysis/train/reconstruction_manifest_tencode_rgbcache.csv
-VAL_FULL=/app/datasets/processed_data/facial-analysis/val/reconstruction_manifest_tencode_rgbcache.csv
-TEST_FULL=/app/datasets/processed_data/facial-analysis/test/reconstruction_manifest_tencode_rgbcache.csv
-TRAIN_10=/app/datasets/processed_data/facial-analysis/train/reconstruction_manifest_tencode_rgbcache_10pct.csv
-VAL_10=/app/datasets/processed_data/facial-analysis/val/reconstruction_manifest_tencode_rgbcache_10pct.csv
-TEST_10=/app/datasets/processed_data/facial-analysis/test/reconstruction_manifest_tencode_rgbcache_10pct.csv
+export TRAIN_FULL=/app/datasets/processed_data/facial-analysis/train/reconstruction_manifest_tencode_rgbcache.csv
+export VAL_FULL=/app/datasets/processed_data/facial-analysis/val/reconstruction_manifest_tencode_rgbcache.csv
+export TEST_FULL=/app/datasets/processed_data/facial-analysis/test/reconstruction_manifest_tencode_rgbcache.csv
+export TRAIN_10=/app/datasets/processed_data/facial-analysis/train/reconstruction_manifest_tencode_rgbcache_10pct.csv
+export VAL_10=/app/datasets/processed_data/facial-analysis/val/reconstruction_manifest_tencode_rgbcache_10pct.csv
+export TEST_10=/app/datasets/processed_data/facial-analysis/test/reconstruction_manifest_tencode_rgbcache_10pct.csv
 
-python scripts/sample_manifest.py \
+python scripts/data/sample_manifest.py \
   --input-manifest "$TRAIN_FULL" \
   --output-manifest "$TRAIN_10" \
   --fraction 0.1 \
   --seed 44
 
-python scripts/sample_manifest.py \
+python scripts/data/sample_manifest.py \
   --input-manifest "$VAL_FULL" \
   --output-manifest "$VAL_10" \
   --fraction 0.1 \
   --seed 44
 
-python scripts/sample_manifest.py \
+python scripts/data/sample_manifest.py \
   --input-manifest "$TEST_FULL" \
   --output-manifest "$TEST_10" \
   --fraction 0.1 \
@@ -329,6 +329,9 @@ cd /app/facial-analysis
 export CUDA_VISIBLE_DEVICES=0
 export PROCESSED_ROOT=/app/datasets/processed_data/facial-analysis
 export PYTHONPATH="/app/facial-analysis:/app/faceptor/faceptor_dir/faceptor_project${PYTHONPATH:+:$PYTHONPATH}"
+export TRAIN_10=/app/datasets/processed_data/facial-analysis/train/reconstruction_manifest_tencode_rgbcache_10pct.csv
+export VAL_10=/app/datasets/processed_data/facial-analysis/val/reconstruction_manifest_tencode_rgbcache_10pct.csv
+export TEST_10=/app/datasets/processed_data/facial-analysis/test/reconstruction_manifest_tencode_rgbcache_10pct.csv
 
 FACEPTOR_CHECKPOINT="$(find /app/faceptor/faceptor_dir/output \
   -type f \
@@ -350,7 +353,7 @@ frame condition.
 ### Events → grayscale
 
 ```bash
-python scripts/train_grayscale_teacher_student.py \
+python scripts/teacher_student/train_grayscale_teacher_student.py \
   --manifest "$TRAIN_10" \
   --eval-manifest "$VAL_10" \
   --output-dir /app/output/pretraining/tencode-events-gray-10pct \
@@ -360,7 +363,7 @@ python scripts/train_grayscale_teacher_student.py \
   --faceptor-factory facial_analysis.faceptor_factory:make_faceptor_backbone \
   --image-size 224 --sequence-length 1 \
   --event-height 640 --event-width 640 --timestamp-unit us \
-  --batch-size 128 --epochs 20 --num-workers 16 \
+  --batch-size 160 --epochs 20 --num-workers 16 \
   --learning-rate 1e-4 --weight-decay 0.05 \
   --reconstruction-weight 1.0 --kd-weight 1.0 \
   --ssim-weight 0.5 --gradient-weight 0.1 \
@@ -371,7 +374,7 @@ python scripts/train_grayscale_teacher_student.py \
 ### Events + initial grayscale frame → grayscale
 
 ```bash
-python scripts/train_grayscale_conditioned_teacher_student.py \
+python scripts/teacher_student/train_grayscale_conditioned_teacher_student.py \
   --manifest "$TRAIN_10" \
   --eval-manifest "$VAL_10" \
   --output-dir /app/output/pretraining/tencode-events-initial-gray-to-gray-10pct \
@@ -381,7 +384,7 @@ python scripts/train_grayscale_conditioned_teacher_student.py \
   --faceptor-factory facial_analysis.faceptor_factory:make_faceptor_backbone \
   --image-size 224 --sequence-length 1 \
   --event-height 640 --event-width 640 --timestamp-unit us \
-  --batch-size 128 --epochs 20 --num-workers 16 \
+  --batch-size 160 --epochs 20 --num-workers 16 \
   --learning-rate 1e-4 --weight-decay 0.05 \
   --reconstruction-weight 1.0 --kd-weight 1.0 \
   --ssim-weight 0.5 --gradient-weight 0.1 \
@@ -392,7 +395,7 @@ python scripts/train_grayscale_conditioned_teacher_student.py \
 ### Events → RGB
 
 ```bash
-python scripts/train_teacher_student.py \
+python scripts/teacher_student/train_teacher_student.py \
   --manifest "$TRAIN_10" \
   --eval-manifest "$VAL_10" \
   --output-dir /app/output/pretraining/tencode-events-to-rgb-10pct \
@@ -402,7 +405,7 @@ python scripts/train_teacher_student.py \
   --faceptor-factory facial_analysis.faceptor_factory:make_faceptor_backbone \
   --image-size 224 --sequence-length 1 \
   --event-height 640 --event-width 640 --timestamp-unit us \
-  --batch-size 128 --epochs 20 --num-workers 16 \
+  --batch-size 160 --epochs 20 --num-workers 16 \
   --learning-rate 1e-4 --weight-decay 0.05 \
   --reconstruction-weight 1.0 --kd-weight 1.0 \
   --ssim-weight 0.5 --gradient-weight 0.1 \
@@ -413,7 +416,7 @@ python scripts/train_teacher_student.py \
 ### Events + initial RGB frame → RGB
 
 ```bash
-python scripts/train_rgb_conditioned_teacher_student.py \
+python scripts/teacher_student/train_rgb_conditioned_teacher_student.py \
   --manifest "$TRAIN_10" \
   --eval-manifest "$VAL_10" \
   --output-dir /app/output/pretraining/tencode-events-initial-rgb-to-rgb-10pct \
@@ -423,12 +426,48 @@ python scripts/train_rgb_conditioned_teacher_student.py \
   --faceptor-factory facial_analysis.faceptor_factory:make_faceptor_backbone \
   --image-size 224 --sequence-length 1 \
   --event-height 640 --event-width 640 --timestamp-unit us \
-  --batch-size 128 --epochs 20 --num-workers 16 \
+  --batch-size 160 --epochs 20 --num-workers 16 \
   --learning-rate 1e-4 --weight-decay 0.05 \
   --reconstruction-weight 1.0 --kd-weight 1.0 \
   --ssim-weight 0.5 --gradient-weight 0.1 \
   --target-ssim 0.90 --target-psnr 25 --target-l1 0.05 \
   --amp --device cuda:0
+```
+
+### Enhanced events + initial grayscale frame → grayscale
+
+This is a separate experimental method. It uses multiscale initial-frame
+features, gated fusion, and residual prediction. It does not overwrite the
+original conditioned run.
+
+```bash
+python scripts/teacher_student/enhanced/train_grayscale_residual_teacher_student.py \
+  --manifest "$TRAIN_10" \
+  --eval-manifest "$VAL_10" \
+  --output-dir /app/output/pretraining/tencode-events-initial-gray-to-gray-enhanced-10pct \
+  --representation tencode \
+  --teacher-type faceptor \
+  --teacher-checkpoint "$FACEPTOR_CHECKPOINT" \
+  --faceptor-factory facial_analysis.faceptor_factory:make_faceptor_backbone \
+  --image-size 224 --sequence-length 1 \
+  --event-height 640 --event-width 640 --timestamp-unit us \
+  --batch-size 160 --epochs 5 --num-workers 16 \
+  --learning-rate 1e-4 --weight-decay 0.05 \
+  --reconstruction-weight 1.0 --kd-weight 1.0 \
+  --ssim-weight 0.5 --gradient-weight 0.1 \
+  --residual-scale 0.5 \
+  --target-ssim 0.90 --target-psnr 25 --target-l1 0.05 \
+  --amp --device cuda:0
+```
+
+Export its complete-sequence comparison videos with:
+
+```bash
+python scripts/teacher_student/enhanced/make_grayscale_residual_reconstruction_videos.py \
+  --checkpoint /app/output/pretraining/tencode-events-initial-gray-to-gray-enhanced-10pct/best.pt \
+  --manifest /app/datasets/processed_data/facial-analysis/test/reconstruction_manifest_tencode_rgbcache.csv \
+  --output-dir /app/output/pretraining/tencode-events-initial-gray-to-gray-enhanced-10pct/test-videos \
+  --device cuda:0 --batch-size 32 --num-workers 8
 ```
 
 Training artifacts are written to separate directories under:
@@ -456,7 +495,7 @@ first create the test RGB cache if it has not been generated, then use the
 RGB event-only checkpoint:
 
 ```bash
-python scripts/make_reconstruction_videos.py \
+python scripts/reconstruction/make_reconstruction_videos.py \
   --checkpoint /app/output/pretraining/tencode-events-to-rgb-10pct/best.pt \
   --manifest "$TEST_10" \
   --output-dir /app/output/pretraining/tencode-events-to-rgb-10pct/test-videos \

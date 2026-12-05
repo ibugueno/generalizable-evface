@@ -9,7 +9,7 @@ sys.path.insert(0, str(Path(__file__).parents[1]))
 
 class SampleManifestTests(unittest.TestCase):
     def test_sampling_is_fixed_and_keeps_each_clip(self):
-        from scripts import sample_manifest
+        from scripts.data import sample_manifest
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

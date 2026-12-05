@@ -18,7 +18,7 @@ except ImportError:  # pragma: no cover
 @unittest.skipIf(h5py is None, "h5py is provided by the project container")
 class PreprocessTests(unittest.TestCase):
     def test_fps_aligned_pairs_and_context_manifest(self):
-        from scripts import preprocess_facevent
+        from scripts.data import preprocess_facevent
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "dataset" / "0000" / "0000"
@@ -65,7 +65,7 @@ class PreprocessTests(unittest.TestCase):
             self.assertTrue(Path(pairs[0]["png_path"]).is_file())
 
     def test_tencode_small_png_is_discarded_without_writing_npy(self):
-        from scripts import preprocess_facevent
+        from scripts.data import preprocess_facevent
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "dataset" / "0000" / "0000"

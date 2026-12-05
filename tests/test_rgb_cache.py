@@ -19,7 +19,7 @@ except ImportError:  # pragma: no cover
 class RGBCacheTests(unittest.TestCase):
     def test_cache_rewrites_manifest_and_dataset_reads_cached_frame(self):
         from facial_analysis.dataset import FacEventReconstructionDataset
-        from scripts import cache_rgb_frames
+        from scripts.data import cache_rgb_frames
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
